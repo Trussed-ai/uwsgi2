@@ -36,8 +36,23 @@ void uwsgi_mule(int id) {
 
 	int i;
 
+	// Run the plugins' fork hooks around mule forks too, as uwsgi_respawn_worker() does for workers
+	// (py-call-uwsgi-fork-hooks: the master releases the GIL, so a mule forked without them runs
+	// Python code without holding it).
+	for (i = 0; i < 256; i++) {
+		if (uwsgi.p[i]->pre_uwsgi_fork) {
+			uwsgi.p[i]->pre_uwsgi_fork();
+		}
+	}
+
 	pid_t pid = uwsgi_fork(uwsgi.mules[id - 1].name);
 	if (pid == 0) {
+		for (i = 0; i < 256; i++) {
+			if (uwsgi.p[i]->post_uwsgi_fork) {
+				uwsgi.p[i]->post_uwsgi_fork(1);
+			}
+		}
+
 #ifdef __linux__
 		if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0)) {
 			uwsgi_error("prctl()");
@@ -83,7 +98,15 @@ void uwsgi_mule(int id) {
 		uwsgi_mule_run();
 
 	}
-	else if (pid > 0) {
+	else {
+		for (i = 0; i < 256; i++) {
+			if (uwsgi.p[i]->post_uwsgi_fork) {
+				uwsgi.p[i]->post_uwsgi_fork(0);
+			}
+		}
+	}
+
+	if (pid > 0) {
 		uwsgi.mules[id - 1].id = id;
 		uwsgi.mules[id - 1].pid = pid;
 		uwsgi_log("spawned uWSGI mule %d (pid: %d)\n", id, (int) pid);
