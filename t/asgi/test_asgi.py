@@ -1232,6 +1232,34 @@ class LogVarTest(WebSocketTestCase):
         self.assertEqual(self.lines('/ws/logvar?sid=w1 rid=- sid=w1 ev=close'), ['/ws/logvar?sid=w1 rid=- sid=w1 ev=close'])
 
 
+class RequestTimeLogTest(unittest.TestCase):
+    """%(msecs) is the time of the request itself: not the idle time of its keep-alive connection."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = Server('--log-format', 'MS %(uri) %(msecs)')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+
+    def msecs(self, uri):
+        lines = wait_log(self.server, 'MS %s ' % uri)
+        self.assertEqual(len(lines), 1, lines)
+        return int(lines[0].rsplit(' ', 1)[1])
+
+    def test_request_time(self):
+        client = Client()
+        self.addCleanup(client.close)
+        client.get('/sleep?delay=0.25')
+        time.sleep(0.5)
+        client.get('/?after-idle')
+        client.get('/stream?n=4&delay=0.05')
+        self.assertTrue(240 <= self.msecs('/sleep?delay=0.25') < 400)
+        self.assertLess(self.msecs('/?after-idle'), 50)
+        self.assertTrue(190 <= self.msecs('/stream?n=4&delay=0.05') < 350)
+
+
 class WebSocketDefaultLogTest(WebSocketTestCase):
     def test_default_format(self):
         server = Server()
