@@ -114,6 +114,15 @@ PyObject *asgi_callable_new(int kind, struct asgi_conn *conn) {
 	return (PyObject *) ac;
 }
 
+// the connection (and request generation) of one of our callables, NULL for any other object
+struct asgi_conn *asgi_callable_conn(PyObject *ob, uint64_t *gen) {
+	if (!ob || Py_TYPE(ob) != &asgi_callable_type)
+		return NULL;
+	struct asgi_callable *ac = (struct asgi_callable *) ob;
+	*gen = ac->gen;
+	return ac->conn;
+}
+
 struct asgi_ready {
 	PyObject_HEAD
 	// NULL means None

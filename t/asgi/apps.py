@@ -84,6 +84,12 @@ async def websocket(scope, receive, send):
     if path == '/ws/raise-early':
         raise RuntimeError('raised before the handshake was answered')
 
+    if path == '/ws/logvar':
+        # a session id known before the handshake is answered: in both log lines
+        import uwsgi
+
+        uwsgi.set_logvar('session_id', query['sid'])
+
     subprotocol = scope['subprotocols'][-1] if path == '/ws/subprotocol' else None
     await send({'type': 'websocket.accept', 'subprotocol': subprotocol, 'headers': [(b'x-accepted', b'yes')]})
 
@@ -178,6 +184,12 @@ async def websocket(scope, receive, send):
             await send({'type': 'websocket.send', 'text': message['text']})
         else:
             await send({'type': 'websocket.send', 'bytes': message['bytes']})
+
+
+async def child_logvar(value):
+    import uwsgi
+
+    uwsgi.set_logvar('session_id', value)
 
 
 async def app(scope, receive, send):
@@ -275,6 +287,28 @@ async def app(scope, receive, send):
         in_thread = await loop.run_in_executor(None, sum, [1, 2, 3])
         view = {'loop': type(loop).__module__, 'fetched': answer.decode().rsplit('\r\n', 1)[-1], 'in_thread': in_thread}
         await respond(send, json.dumps(view).encode())
+
+    elif path == '/logvar':
+        # log variables of the request, set before and after waiting, by the task or one it starts
+        import uwsgi
+
+        uwsgi.set_logvar('request_id', query['id'])
+        await asyncio.sleep(float(query.get('delay', 0)))
+        if 'child' in query:
+            await asyncio.create_task(child_logvar(query['child']))
+        # bytes, or None
+        await respond(send, uwsgi.get_logvar('request_id') or b'')
+
+    elif path == '/logvar-late':
+        # a task that outlives its request has no request to log into
+        import uwsgi
+
+        await respond(send, b'answered')
+        try:
+            uwsgi.set_logvar('request_id', 'late')
+            EVENTS.append('late logvar accepted')
+        except SystemError:
+            EVENTS.append('late logvar refused')
 
     elif path == '/twice':
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})

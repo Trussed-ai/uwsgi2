@@ -1187,6 +1187,51 @@ class WebSocketLogTest(WebSocketTestCase):
         self.assertEqual(self.log('/ws/deny'), ['/ws/deny 401 - - -/- -/- -'])
 
 
+class LogVarTest(WebSocketTestCase):
+    """uwsgi.set_logvar() and uwsgi.get_logvar() act on the request of the task that calls them."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = Server('--log-format', 'LV %(uri) rid=%(request_id) sid=%(session_id) ev=%(ws_event)')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+
+    def lines(self, needle):
+        return [line[3:] for line in wait_log(self.server, 'LV ' + needle)]
+
+    def test_concurrent_requests_keep_their_own(self):
+        # set, wait, answer: in an order that differs from the order of arrival
+        clients = []
+        for i in range(20):
+            client = Client()
+            self.addCleanup(client.close)
+            client.send(b'GET /logvar?id=r%d&delay=%.2f HTTP/1.1\r\nHost: test\r\n\r\n' % (i, (20 - i) * 0.01))
+            clients.append(client)
+        for i, client in enumerate(clients):
+            self.assertEqual(client.read_response()[2], b'r%d' % i)
+        for i in range(20):
+            self.assertEqual(self.lines('/logvar?id=r%d&' % i), ['/logvar?id=r%d&delay=%.2f rid=r%d sid=- ev=-' % (i, (20 - i) * 0.01, i)])
+
+    def test_tasks_of_the_request(self):
+        self.assertEqual(get('/logvar?id=c1&child=s1')[2], b'c1')
+        self.assertEqual(self.lines('/logvar?id=c1&'), ['/logvar?id=c1&child=s1 rid=c1 sid=s1 ev=-'])
+
+    def test_after_the_request(self):
+        get('/events/clear')
+        self.assertEqual(get('/logvar-late')[2], b'answered')
+        self.wait_event('late logvar refused')
+        self.assertEqual(self.lines('/logvar-late'), ['/logvar-late rid=- sid=- ev=-'])
+
+    def test_websocket_lines(self):
+        ws = self.ws('/ws/logvar?sid=w1')
+        self.assertEqual(self.lines('/ws/logvar?sid=w1'), ['/ws/logvar?sid=w1 rid=- sid=w1 ev=open'])
+        ws.close_frame(1000)
+        ws.recv_close()
+        self.assertEqual(self.lines('/ws/logvar?sid=w1 rid=- sid=w1 ev=close'), ['/ws/logvar?sid=w1 rid=- sid=w1 ev=close'])
+
+
 class WebSocketDefaultLogTest(WebSocketTestCase):
     def test_default_format(self):
         server = Server()

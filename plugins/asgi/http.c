@@ -1065,6 +1065,20 @@ void asgi_http_task_finished(struct asgi_conn *c, uint64_t gen, PyObject *task) 
 	asgi_http_incomplete(c);
 }
 
+// the engine's own context does not keep the request variable
+static void asgi_dispatch_context_reset(PyObject *token) {
+	if (!token)
+		return;
+	PyObject *type, *value, *tb;
+	// an error of the application is still to be reported
+	PyErr_Fetch(&type, &value, &tb);
+	if (PyContextVar_Reset(uasgi.request_var, token)) {
+		PyErr_Clear();
+	}
+	Py_DECREF(token);
+	PyErr_Restore(type, value, tb);
+}
+
 // a request head has been parsed: serve it
 void asgi_http_dispatch(struct asgi_conn *c) {
 	struct wsgi_request *wsgi_req = c->wsgi_req;
@@ -1140,6 +1154,17 @@ void asgi_http_dispatch(struct asgi_conn *c) {
 	if (c->ws) {
 		asgi_ws_begin(c, receive);
 	}
+	/*
+		The application and its task run with the request in a context
+		variable: tasks copy their context when they are created, so the
+		request's task and the ones it starts know their request, and
+		uwsgi.* functions (uwsgi.set_logvar()...) act on it.
+	*/
+	PyObject *token = receive ? PyContextVar_Set(uasgi.request_var, receive) : NULL;
+	if (receive && !token) {
+		asgi_print_exception("request context");
+	}
+
 	PyObject *coro = NULL;
 	if (receive && send) {
 		PyObject *args[3] = { scope, receive, send };
@@ -1149,6 +1174,7 @@ void asgi_http_dispatch(struct asgi_conn *c) {
 	Py_XDECREF(receive);
 	Py_XDECREF(send);
 	if (!coro) {
+		asgi_dispatch_context_reset(token);
 		asgi_print_exception("application");
 		if (c->gen == gen && c->state == ASGI_ACTIVE)
 			asgi_http_incomplete(c);
@@ -1165,6 +1191,7 @@ void asgi_http_dispatch(struct asgi_conn *c) {
 		task = PyObject_CallOneArg(uasgi.create_task, coro);
 	}
 	Py_DECREF(coro);
+	asgi_dispatch_context_reset(token);
 	if (!task) {
 		asgi_print_exception("application task");
 		if (c->gen == gen && c->state == ASGI_ACTIVE)

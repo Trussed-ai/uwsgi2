@@ -345,6 +345,35 @@ static PyObject *asgi_intern(char *value) {
 	return s;
 }
 
+/*
+	uwsgi.current_wsgi_req: the request of the running task, so that
+	uwsgi.* functions called by the application (uwsgi.set_logvar(),
+	uwsgi.get_logvar()...) act on its own request, not on whichever the
+	engine touched last. Outside a request (lifespan, loop callbacks) it is
+	uwsgi.wsgi_req, as with the default; for a request that is over (a task
+	that outlived its response) there is none: its core may be serving
+	another request already.
+*/
+static struct wsgi_request *asgi_current_wsgi_req(void) {
+	PyObject *value = NULL;
+	uint64_t gen = 0;
+
+	// another thread (without the GIL) cannot look at Python
+	if (!uasgi.request_var || !PyGILState_Check())
+		return uwsgi.wsgi_req;
+	if (PyContextVar_Get(uasgi.request_var, NULL, &value)) {
+		PyErr_Clear();
+		return uwsgi.wsgi_req;
+	}
+	struct asgi_conn *c = asgi_callable_conn(value, &gen);
+	Py_XDECREF(value);
+	if (!c)
+		return uwsgi.wsgi_req;
+	if (c->gen != gen || c->state != ASGI_ACTIVE)
+		return NULL;
+	return c->wsgi_req;
+}
+
 static void asgi_loop() {
 	int i;
 
@@ -388,6 +417,9 @@ static void asgi_loop() {
 	uasgi.create_task = asgi_attr(uasgi.loop, "create_task");
 	uasgi.call_later = asgi_attr(uasgi.loop, "call_later");
 	uasgi.call_soon = asgi_attr(uasgi.loop, "call_soon");
+	uasgi.request_var = PyContextVar_New("uwsgi.asgi.request", NULL);
+	if (!uasgi.request_var)
+		uwsgi_pyexit;
 	uasgi.task_type = asgi_attr(asyncio, "Task");
 
 #if PY_VERSION_HEX >= 0x030c0000
@@ -521,6 +553,15 @@ static void asgi_loop() {
 		asgi_on_uwsgi_signal(uwsgi.signal_socket);
 		asgi_on_uwsgi_signal(uwsgi.my_signal_socket);
 	}
+
+	/*
+		asyncio expects SIGPIPE to be ignored, as Python does by default: a
+		broken connection is an EPIPE error. uWSGI's handler (warn_pipe)
+		would also call current_wsgi_req() from a signal handler, which
+		must not touch Python (asgi_current_wsgi_req).
+	*/
+	signal(SIGPIPE, SIG_IGN);
+	uwsgi.current_wsgi_req = asgi_current_wsgi_req;
 
 	// the loop replaces the worker's signal handlers: requests in flight are not cut
 	asgi_on_signal(SIGHUP, UWSGI_RELOAD_CODE);

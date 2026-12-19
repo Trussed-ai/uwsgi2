@@ -231,6 +231,8 @@ struct uwsgi_asgi {
 	PyObject *create_task;
 	PyObject *call_later;
 	PyObject *call_soon;
+	// the request of the running task: its receive() callable (see asgi_current_wsgi_req)
+	PyObject *request_var;
 	// connections with batched output, and the callback that writes it
 	struct asgi_conn *dirty;
 	PyObject *flush_cb;
@@ -305,6 +307,7 @@ extern struct uwsgi_asgi uasgi;
 int asgi_types_init(void);
 PyObject *asgi_callable_new(int, struct asgi_conn *);
 PyObject *asgi_ready_new(PyObject *);
+struct asgi_conn *asgi_callable_conn(PyObject *, uint64_t *);
 
 // conn.c
 void asgi_conn_setup(struct asgi_conn *, struct wsgi_request *);
