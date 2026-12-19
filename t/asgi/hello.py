@@ -26,6 +26,18 @@ async def app(scope, receive, send):
             else:
                 await send({'type': 'websocket.send', 'bytes': message['bytes']})
     assert scope['type'] == 'http'
+    if scope['path'] == '/echo':
+        # read the whole request body and send it back
+        chunks = []
+        while True:
+            message = await receive()
+            chunks.append(message.get('body', b''))
+            if not message.get('more_body'):
+                break
+        body = b''.join(chunks)
+        await send({'type': 'http.response.start', 'status': 200, 'headers': [(b'content-type', b'application/json'), (b'content-length', str(len(body)).encode())]})
+        await send({'type': 'http.response.body', 'body': body})
+        return
     if scope['path'] == '/stream':
         # a response without Content-Length, sent in 20 pieces
         await send({'type': 'http.response.start', 'status': 200, 'headers': [(b'content-type', b'text/plain')]})
