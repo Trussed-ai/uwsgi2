@@ -581,6 +581,12 @@ PyObject *asgi_http_receive(struct asgi_conn *c, uint64_t gen) {
 		return asgi_ready_new(message);
 	}
 
+	// the application is about to wait: what it sent goes out now
+	if (asgi_conn_flush(c)) {
+		asgi_request_finish(c, 1);
+		return asgi_http_receive(c, gen);
+	}
+
 	// wait for more body, or for the end of the connection
 	if (c->recv_fut) {
 		Py_INCREF(c->recv_fut);
@@ -870,7 +876,14 @@ PyObject *asgi_http_send_body(struct asgi_conn *c, PyObject *message) {
 	}
 	body_len -= head_len;
 
-	int lost = cnt > 0 ? asgi_conn_writev(c, iov, cnt) : 0;
+	// the last write of a response goes out at once, with what was batched before it
+	int lost = 0;
+	if (cnt > 0) {
+		lost = more_body ? asgi_conn_write(c, iov, cnt) : asgi_conn_writev(c, iov, cnt);
+	}
+	else if (!more_body) {
+		lost = asgi_conn_flush(c);
+	}
 
 	if (held)
 		PyBuffer_Release(&view);
@@ -1037,6 +1050,9 @@ void asgi_http_task_finished(struct asgi_conn *c, uint64_t gen, PyObject *task) 
 		return;
 	if (c->response_complete)
 		return;
+
+	// what the application sent before it ended still goes out
+	asgi_conn_flush(c);
 
 	if (c->ws) {
 		asgi_ws_task_finished(c, failed);

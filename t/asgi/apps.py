@@ -120,6 +120,27 @@ async def websocket(scope, receive, send):
         await send({'type': 'websocket.close'})
         return
 
+    if path == '/ws/push-wait':
+        # a message, then a wait for something else than the client
+        await send({'type': 'websocket.send', 'text': 'first'})
+        await asyncio.sleep(float(query.get('delay', 1)))
+        await send({'type': 'websocket.send', 'text': 'second'})
+        await send({'type': 'websocket.close'})
+        return
+
+    if path == '/ws/burst':
+        # for every message: small messages, a big one, small ones again, all in one turn
+        while True:
+            message = await receive()
+            if message['type'] == 'websocket.disconnect':
+                return
+            tag = message['text']
+            for i in range(10):
+                await send({'type': 'websocket.send', 'text': '%s-a%d' % (tag, i)})
+            await send({'type': 'websocket.send', 'bytes': tag.encode() * 10000})
+            for i in range(10):
+                await send({'type': 'websocket.send', 'text': '%s-b%d' % (tag, i)})
+
     if path == '/ws/record':
         seen = []
         while True:

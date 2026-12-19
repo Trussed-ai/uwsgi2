@@ -425,6 +425,17 @@ class AsgiTest(unittest.TestCase):
         self.assertEqual(body, b'aaabbbcccddd')
         self.assertGreater(time.time() - started, 0.15)
 
+    def test_chunk_before_a_wait_is_not_held(self):
+        # the chunk must go out when the application starts waiting, not with the next one
+        client = Client()
+        self.addCleanup(client.close)
+        started = time.time()
+        client.send(b'GET /stream?n=2&size=3&delay=1 HTTP/1.1\r\nHost: test\r\n\r\n')
+        client.read_head()
+        self.assertEqual(client._line(), b'3')
+        self.assertEqual(client._exactly(5), b'aaa\r\n')
+        self.assertLess(time.time() - started, 0.5)
+
     def test_small_chunks_are_not_delayed(self):
         # without TCP_NODELAY every request of a keep-alive connection that is
         # answered in several small writes waits ~40 ms for the client's delayed ACK
@@ -830,6 +841,27 @@ class AsgiWebSocketTest(WebSocketTestCase):
             opcode, payload = ws.recv_frame()
             self.assertEqual((opcode, len(payload), payload[:1]), (2, 65536, bytes([i % 256])))
         self.assertEqual(ws.recv_close(), (1000, ''))
+
+    def test_message_before_a_wait_is_not_held(self):
+        ws = self.ws('/ws/push-wait?delay=1')
+        started = time.time()
+        self.assertEqual(ws.recv_frame(), (1, b'first'))
+        self.assertLess(time.time() - started, 0.5)
+        self.assertEqual(ws.recv_frame(), (1, b'second'))
+        self.assertEqual(ws.recv_close()[0], 1000)
+
+    def test_burst_keeps_the_order(self):
+        # small messages wait in a batch, a big one is written at once: the order must hold
+        ws = self.ws('/ws/burst')
+        for tag in ('x', 'y', 'z'):
+            ws.text(tag)
+        for tag in ('x', 'y', 'z'):
+            expected = [(1, ('%s-a%d' % (tag, i)).encode()) for i in range(10)]
+            expected.append((2, tag.encode() * 10000))
+            expected += [(1, ('%s-b%d' % (tag, i)).encode()) for i in range(10)]
+            self.assertEqual([ws.recv_frame() for _ in range(21)], expected)
+        ws.close_frame()
+        self.assertEqual(ws.recv_close()[0], 1000)
 
     def test_slow_application_gets_every_message(self):
         ws = self.ws('/ws/count?delay=0.5', timeout=30)

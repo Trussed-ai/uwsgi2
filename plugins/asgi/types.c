@@ -64,6 +64,9 @@ static PyObject *asgi_callable_call(PyObject *self, PyObject *const *args, size_
 	case ASGI_CB_SWEEP:
 		asgi_sweep();
 		break;
+	case ASGI_CB_FLUSH:
+		asgi_flush_all();
+		break;
 	case ASGI_CB_STOP:
 		asgi_stop(ac->arg);
 		break;

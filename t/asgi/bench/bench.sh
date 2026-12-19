@@ -26,7 +26,9 @@
 #   fastapi  fastapi_app.py, the same cases through FastAPI and Starlette
 #
 # Environment:
-#   VIA, CASES, APPS, SERVERS ("uvicorn engine")
+#   VIA, CASES, APPS
+#   SERVERS     what to compare, the first one is the reference (default "uvicorn engine"):
+#               uvicorn, engine, engine-nobatch (the engine with --asgi-no-write-batching)
 #   NGINX       nginx binary (default: the one in PATH, else /usr/sbin/nginx)
 #   WRK         wrk binary (default: .tools/wrk in the repository)
 #   VENV        virtualenv with uvicorn[standard] and fastapi (default: the aggregator's)
@@ -182,10 +184,15 @@ start_backend() {
 		echo "port 7591 is taken by another process" >&2
 		return 1
 	fi
-	if [ "$1" = engine ]; then
+	if [ "$1" != uvicorn ]; then
 		# shellcheck disable=SC2206
 		cmd=("$ROOT/uwsgi" --http-socket "$address" --asgi "$(module "$3")" --chdir "$HERE" --master --workers 1
 			--virtualenv "$VENV" --die-on-term --disable-logging --listen 1024 ${UWSGI_ARGS:-})
+		case "$1" in
+		engine) ;;
+		engine-nobatch) cmd+=(--asgi-no-write-batching) ;;
+		*) echo "unknown server: $1" >&2; return 1 ;;
+		esac
 	else
 		cmd=("$PYTHON" run_uvicorn.py "$(module "$3")" "${address#127.0.0.1:}")
 	fi
@@ -228,7 +235,7 @@ cpu_ticks() {
 result() {
 	local IFS=$'\t'
 	echo "$*" | tee -a "$RESULTS" |
-		awk -F'\t' '{ printf "  %-10s %-7s %-6s %-8s %9d/s   p50 %7s ms  p99 %7s ms   backend %6s  nginx %6s ms/1k   client %3s%% %s\n",
+		awk -F'\t' '{ printf "  %-10s %-7s %-6s %-14s %9d/s   p50 %7s ms  p99 %7s ms   backend %6s  nginx %6s ms/1k   client %3s%% %s\n",
 			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 }'
 }
 
@@ -337,7 +344,9 @@ done
 
 echo
 echo "mean over $ROUNDS round(s): requests or messages per second, p50 latency (ms), backend CPU (ms per 1000)"
-awk -F'\t' '
+echo "ratios are against $(echo $SERVERS | cut -d' ' -f1)"
+awk -F'\t' -v servers="$SERVERS" '
+	BEGIN { ns = split(servers, srv, " ") }
 	{
 		key = $1 "\t" $2 "\t" $3
 		if (!(key in seen)) { seen[key] = 1; order[++k] = key }
@@ -346,15 +355,30 @@ awk -F'\t' '
 		if ($11 != "-") bad[key] = 1
 	}
 	function mean(a, key, s) { return cnt[key, s] ? a[key, s] / cnt[key, s] : 0 }
+	function short(name) { return name == "engine-nobatch" ? "nobatch" : name }
 	END {
-		printf "  %-10s %-7s %-6s %9s %9s %6s   %15s   %15s   %s\n", "", "", "", "uvicorn", "engine", "ratio",
-			"p50 uv / eng", "CPU uv / eng", "client max"
+		line = sprintf("  %-10s %-7s %-6s", "", "", "")
+		for (j = 1; j <= ns; j++) line = line sprintf(" %9s", short(srv[j]))
+		for (j = 2; j <= ns; j++) line = line sprintf(" %8s", "ratio")
+		line = line "   p50:"
+		for (j = 1; j <= ns; j++) line = line sprintf(" %7s", short(srv[j]))
+		line = line "   CPU:"
+		for (j = 1; j <= ns; j++) line = line sprintf(" %7s", short(srv[j]))
+		print line "   client max"
 		for (i = 1; i <= k; i++) {
 			key = order[i]; split(key, part, "\t")
-			u = mean(rate, key, "uvicorn"); e = mean(rate, key, "engine")
-			printf "  %-10s %-7s %-6s %9d %9d %6s   %6.2f / %6.2f   %6.1f / %6.1f   %3d%%%s\n", part[1], part[2], part[3], u, e,
-				u && e ? sprintf("%.2fx", e / u) : "-", mean(p50, key, "uvicorn"), mean(p50, key, "engine"),
-				mean(cpu, key, "uvicorn"), mean(cpu, key, "engine"), client[key], bad[key] ? "  ERRORS" : ""
+			line = sprintf("  %-10s %-7s %-6s", part[1], part[2], part[3])
+			for (j = 1; j <= ns; j++) line = line sprintf(" %9d", mean(rate, key, srv[j]))
+			ref = mean(rate, key, srv[1])
+			for (j = 2; j <= ns; j++) {
+				r = mean(rate, key, srv[j])
+				line = line sprintf(" %8s", ref && r ? sprintf("%.2fx", r / ref) : "-")
+			}
+			line = line "       "
+			for (j = 1; j <= ns; j++) line = line sprintf(" %7.2f", mean(p50, key, srv[j]))
+			line = line "       "
+			for (j = 1; j <= ns; j++) line = line sprintf(" %7.1f", mean(cpu, key, srv[j]))
+			print line sprintf("   %3d%%%s", client[key], bad[key] ? "  ERRORS" : "")
 		}
 	}' "$RESULTS"
 [ -n "${OUT:-}" ] && echo "raw results: $OUT"

@@ -37,6 +37,7 @@ static struct uwsgi_option asgi_options[] = {
 	{"asgi-forwarded-allow-ips", required_argument, 0, "proxies whose X-Forwarded-For and X-Forwarded-Proto are trusted: addresses and networks separated by commas, \"unix\" for clients of unix sockets, \"*\" for anyone (default: $FORWARDED_ALLOW_IPS, else 127.0.0.1,::1,unix)", uwsgi_opt_set_str, &uasgi.forwarded_allow_ips, 0},
 	{"asgi-no-proxy-headers", no_argument, 0, "ignore X-Forwarded-For and X-Forwarded-Proto", uwsgi_opt_true, &uasgi.no_proxy_headers, 0},
 	{"asgi-no-eager", no_argument, 0, "start each request task through the event loop instead of running it at once", uwsgi_opt_true, &uasgi.no_eager, 0},
+	{"asgi-no-write-batching", no_argument, 0, "write every response chunk and websocket message at once, instead of batching what the application sends in one turn of the event loop", uwsgi_opt_true, &uasgi.no_write_batching, 0},
 	{0, 0, 0, 0, 0, 0, 0},
 };
 
@@ -385,6 +386,7 @@ static void asgi_loop() {
 	uasgi.create_future = asgi_attr(uasgi.loop, "create_future");
 	uasgi.create_task = asgi_attr(uasgi.loop, "create_task");
 	uasgi.call_later = asgi_attr(uasgi.loop, "call_later");
+	uasgi.call_soon = asgi_attr(uasgi.loop, "call_soon");
 	uasgi.task_type = asgi_attr(asyncio, "Task");
 
 #if PY_VERSION_HEX >= 0x030c0000
@@ -526,6 +528,9 @@ static void asgi_loop() {
 
 	uasgi.sweep_cb = asgi_callable_new(ASGI_CB_SWEEP, NULL);
 	if (!uasgi.sweep_cb)
+		uwsgi_pyexit;
+	uasgi.flush_cb = asgi_callable_new(ASGI_CB_FLUSH, NULL);
+	if (!uasgi.flush_cb)
 		uwsgi_pyexit;
 	asgi_sweep_schedule();
 

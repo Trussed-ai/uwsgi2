@@ -122,8 +122,8 @@ void asgi_ws_begin(struct asgi_conn *c, PyObject *receive) {
 	Py_XINCREF(receive);
 }
 
-// write a frame, or queue what the socket does not take
-static int asgi_ws_frame(struct asgi_conn *c, uint8_t opcode, char *data, size_t len) {
+// write a frame, or queue what the socket does not take; a batched frame can wait (asgi_conn_write)
+static int asgi_ws_frame(struct asgi_conn *c, uint8_t opcode, char *data, size_t len, int batched) {
 	char head[10];
 	struct iovec iov[2];
 	int cnt = 1;
@@ -136,7 +136,7 @@ static int asgi_ws_frame(struct asgi_conn *c, uint8_t opcode, char *data, size_t
 		cnt = 2;
 	}
 	c->wsgi_req->response_size += iov[0].iov_len + len;
-	return asgi_conn_writev(c, iov, cnt);
+	return batched ? asgi_conn_write(c, iov, cnt) : asgi_conn_writev(c, iov, cnt);
 }
 
 static void asgi_ws_send_close(struct asgi_conn *c, uint16_t code, char *reason, size_t reason_len) {
@@ -229,7 +229,7 @@ void asgi_ws_input(struct asgi_conn *c, const char *data, size_t len) {
 			break;
 		case UWSGI_WEBSOCKET_PING:
 			if (c->ws_state == ASGI_WS_OPEN) {
-				asgi_ws_frame(c, UWSGI_WEBSOCKET_PONG, ev.buf, ev.len);
+				asgi_ws_frame(c, UWSGI_WEBSOCKET_PONG, ev.buf, ev.len, 0);
 			}
 			break;
 		case UWSGI_WEBSOCKET_PONG:
@@ -321,6 +321,12 @@ PyObject *asgi_ws_receive(struct asgi_callable *ac) {
 			asgi_ws_resume(c);
 		}
 		return asgi_ready_new(message);
+	}
+
+	// the application is about to wait: what it sent goes out now
+	if (asgi_conn_flush(c)) {
+		asgi_request_finish(c, 1);
+		return asgi_ws_receive(ac);
 	}
 
 	if (c->recv_fut) {
@@ -444,7 +450,7 @@ static PyObject *asgi_ws_send_message(struct asgi_conn *c, PyObject *message) {
 	}
 
 	if (opcode) {
-		int lost = asgi_ws_frame(c, opcode, data, len);
+		int lost = asgi_ws_frame(c, opcode, data, len, 1);
 		if (held)
 			PyBuffer_Release(&view);
 		if (lost) {
@@ -662,7 +668,7 @@ void asgi_ws_tick(struct asgi_conn *c, time_t now) {
 		c->ws_last_ping = now;
 		// the pong must come later than the ping to count
 		c->ws_last_pong = now - 1;
-		if (asgi_ws_frame(c, UWSGI_WEBSOCKET_PING, NULL, 0)) {
+		if (asgi_ws_frame(c, UWSGI_WEBSOCKET_PING, NULL, 0, 0)) {
 			asgi_request_finish(c, 1);
 		}
 	}

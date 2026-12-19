@@ -3,8 +3,9 @@
 /*
 
 	Connection I/O: everything here runs inside an event loop callback and
-	never waits. Reads feed the request parser or the request body, writes
-	go to the socket at once and only what the socket refuses is queued.
+	never waits. Reads feed the request parser or the request body. Writes
+	go to the socket at once (asgi_conn_writev) and only what the socket
+	refuses is queued, or are batched (asgi_conn_write): see asgi_conn_write.
 
 */
 
@@ -226,6 +227,7 @@ static void asgi_conn_reset_request(struct asgi_conn *c) {
 	c->chunk_remaining = 0;
 	asgi_buf_reset(&c->in);
 	asgi_buf_reset(&c->out);
+	c->batched = 0;
 }
 
 // a connection has just been accepted on wsgi_req
@@ -275,6 +277,7 @@ static void asgi_conn_release(struct asgi_conn *c) {
 	asgi_buf_reset(&c->in);
 	asgi_buf_reset(&c->carry);
 	asgi_buf_reset(&c->out);
+	c->batched = 0;
 	Py_CLEAR(c->client);
 	c->client_trusted = -1;
 	Py_CLEAR(c->server);
@@ -528,46 +531,79 @@ void asgi_conn_on_writable(struct asgi_conn *c) {
 }
 
 /*
-	Write to the client, or queue what the socket does not take.
+	Write to the client, or queue what the socket does not take. Batched
+	bytes waiting in the output buffer go first, in the same system call.
 	Returns -1 when the connection is lost.
 */
 int asgi_conn_writev(struct asgi_conn *c, struct iovec *iov, int cnt) {
-	int i;
-	size_t total = 0;
-	ssize_t written = 0;
+	struct iovec all[8];
+	int i, n = 0;
+	size_t total = 0, pending, skip;
+	ssize_t written;
 
 	if (c->disconnected)
 		return -1;
 
-	for (i = 0; i < cnt; i++) {
-		total += iov[i].iov_len;
+	// the socket is full: everything waits behind what it has not taken
+	if (c->writing || cnt >= 8) {
+		for (i = 0; i < cnt; i++) {
+			asgi_buf_append(&c->out, iov[i].iov_base, iov[i].iov_len);
+		}
+		if (c->writing)
+			return 0;
+		cnt = 0;
 	}
 
-	if (asgi_buf_len(&c->out) == 0) {
-		if (cnt == 1) {
-			written = send(c->fd, iov[0].iov_base, iov[0].iov_len, MSG_NOSIGNAL);
+	pending = asgi_buf_len(&c->out);
+	c->batched = 0;
+	if (pending) {
+		all[n].iov_base = c->out.buf + c->out.pos;
+		all[n].iov_len = pending;
+		total += pending;
+		n++;
+	}
+	for (i = 0; i < cnt; i++) {
+		if (!iov[i].iov_len)
+			continue;
+		all[n++] = iov[i];
+		total += iov[i].iov_len;
+	}
+	if (!total)
+		return 0;
+
+	do {
+		if (n == 1) {
+			written = send(c->fd, all[0].iov_base, all[0].iov_len, MSG_NOSIGNAL);
 		}
 		else {
 			struct msghdr msg;
 			memset(&msg, 0, sizeof(struct msghdr));
-			msg.msg_iov = iov;
-			msg.msg_iovlen = cnt;
+			msg.msg_iov = all;
+			msg.msg_iovlen = n;
 			written = sendmsg(c->fd, &msg, MSG_NOSIGNAL);
 		}
-		if (written < 0) {
-			if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
-				c->disconnected = 1;
-				c->wsgi_req->write_errors++;
-				return -1;
-			}
-			written = 0;
+	} while (written < 0 && errno == EINTR);
+
+	if (written < 0) {
+		if (errno != EAGAIN && errno != EWOULDBLOCK) {
+			c->disconnected = 1;
+			c->wsgi_req->write_errors++;
+			return -1;
 		}
-		if ((size_t) written == total)
-			return 0;
+		written = 0;
 	}
 
+	// what was batched leaves the buffer first
+	skip = written;
+	if (pending) {
+		size_t used = UMIN(skip, pending);
+		asgi_buf_consume(&c->out, used);
+		skip -= used;
+	}
+	if ((size_t) written == total)
+		return 0;
+
 	// queue the rest
-	size_t skip = written;
 	for (i = 0; i < cnt; i++) {
 		if (skip >= iov[i].iov_len) {
 			skip -= iov[i].iov_len;
@@ -578,4 +614,83 @@ int asgi_conn_writev(struct asgi_conn *c, struct iovec *iov, int cnt) {
 	}
 	asgi_conn_start_write(c);
 	return 0;
+}
+
+/*
+	A write that can wait: the bytes are kept in the output buffer and go
+	out with the ones that follow, in one system call, when
+
+	- the application is about to wait in receive() (asgi_conn_flush),
+	- its turn of the event loop is over (asgi_flush_all, through call_soon),
+	- a write that cannot wait comes (asgi_conn_writev),
+	- or the batch is big enough.
+
+	The flush on receive() covers request/response exchanges at no cost in
+	latency; the flush at the end of the turn covers whatever is sent
+	without waiting for the client (streamed responses, pushed messages).
+
+	Returns -1 when the connection is lost.
+*/
+int asgi_conn_write(struct asgi_conn *c, struct iovec *iov, int cnt) {
+	size_t total = 0;
+	int i;
+
+	if (uasgi.no_write_batching || c->writing || c->disconnected)
+		return asgi_conn_writev(c, iov, cnt);
+
+	for (i = 0; i < cnt; i++) {
+		total += iov[i].iov_len;
+	}
+	// big writes are not copied
+	if (total >= ASGI_BATCH_DIRECT || asgi_buf_len(&c->out) + total > ASGI_BATCH_MAX)
+		return asgi_conn_writev(c, iov, cnt);
+
+	for (i = 0; i < cnt; i++) {
+		asgi_buf_append(&c->out, iov[i].iov_base, iov[i].iov_len);
+	}
+	if (!c->batched) {
+		c->batched = 1;
+		if (!c->dirty) {
+			c->dirty = 1;
+			c->next_dirty = uasgi.dirty;
+			uasgi.dirty = c;
+		}
+		if (!uasgi.flush_scheduled) {
+			PyObject *ret = PyObject_CallOneArg(uasgi.call_soon, uasgi.flush_cb);
+			if (ret) {
+				Py_DECREF(ret);
+				uasgi.flush_scheduled = 1;
+			}
+			else {
+				// nothing will come back for it: write now
+				asgi_print_exception("call_soon()");
+				return asgi_conn_writev(c, NULL, 0);
+			}
+		}
+	}
+	return 0;
+}
+
+// write what is batched: -1 when the connection is lost (the caller ends the request)
+int asgi_conn_flush(struct asgi_conn *c) {
+	if (!c->batched)
+		return 0;
+	return asgi_conn_writev(c, NULL, 0);
+}
+
+// the end of the turn: write what every connection has batched
+void asgi_flush_all() {
+	struct asgi_conn *c = uasgi.dirty;
+
+	uasgi.dirty = NULL;
+	uasgi.flush_scheduled = 0;
+	while (c) {
+		struct asgi_conn *next = c->next_dirty;
+		c->dirty = 0;
+		c->next_dirty = NULL;
+		if (c->state == ASGI_ACTIVE && asgi_conn_flush(c)) {
+			asgi_request_finish(c, 1);
+		}
+		c = next;
+	}
 }

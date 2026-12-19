@@ -37,11 +37,22 @@ extern struct uwsgi_python up;
 #define ASGI_CB_POLL		9
 #define ASGI_CB_WS_RECEIVE	10
 #define ASGI_CB_WS_SEND		11
+#define ASGI_CB_FLUSH		12
 
 // send() waits for the socket once this much output is queued
 #define ASGI_OUT_HIGH	(64 * 1024)
 // the socket is not read while this much request body waits for receive()
 #define ASGI_IN_HIGH	(1024 * 1024)
+
+/*
+	Write batching: response chunks and websocket messages wait in the
+	output buffer until the application is about to wait (or its turn of the
+	event loop ends), and go out together in one system call.
+*/
+// a batch is written as soon as it reaches this size
+#define ASGI_BATCH_MAX		(32 * 1024)
+// bigger writes are not copied: they go out at once, after what is batched
+#define ASGI_BATCH_DIRECT	(8 * 1024)
 
 // websocket states
 // the handshake is not answered yet
@@ -118,6 +129,11 @@ struct asgi_conn {
 	unsigned int ws_connect_delivered:1;
 	// the application has (or does not need) its websocket.disconnect
 	unsigned int ws_disconnect_queued:1;
+	// out holds batched bytes that no write has been attempted for (never while writing)
+	unsigned int batched:1;
+	// on the list of connections to flush (uasgi.dirty)
+	unsigned int dirty:1;
+	struct asgi_conn *next_dirty;
 
 	// request body still to come (Content-Length framing)
 	uint64_t body_remaining;
@@ -147,7 +163,7 @@ struct asgi_conn {
 	struct asgi_buf in;
 	// bytes read past the end of the current request
 	struct asgi_buf carry;
-	// response bytes the socket did not take yet
+	// response bytes the socket did not take yet, or batched ones
 	struct asgi_buf out;
 
 	// event loop callbacks bound to this connection (created once)
@@ -183,6 +199,7 @@ struct uwsgi_asgi {
 	int loop_poll;
 	char *forwarded_allow_ips;
 	int no_proxy_headers;
+	int no_write_batching;
 	// X-Forwarded-For and X-Forwarded-Proto are honoured from someone
 	int proxy_headers;
 
@@ -207,6 +224,11 @@ struct uwsgi_asgi {
 	PyObject *create_future;
 	PyObject *create_task;
 	PyObject *call_later;
+	PyObject *call_soon;
+	// connections with batched output, and the callback that writes it
+	struct asgi_conn *dirty;
+	PyObject *flush_cb;
+	int flush_scheduled;
 	PyObject *task_type;
 	PyObject *task_kwnames;
 	// strong references to the running tasks
@@ -285,6 +307,9 @@ void asgi_conn_on_writable(struct asgi_conn *);
 void asgi_conn_start_read(struct asgi_conn *);
 void asgi_conn_stop_read(struct asgi_conn *);
 int asgi_conn_writev(struct asgi_conn *, struct iovec *, int);
+int asgi_conn_write(struct asgi_conn *, struct iovec *, int);
+int asgi_conn_flush(struct asgi_conn *);
+void asgi_flush_all(void);
 void asgi_conn_drop(struct asgi_conn *);
 void asgi_conn_hangup(struct asgi_conn *);
 void asgi_conn_process(struct asgi_conn *);
