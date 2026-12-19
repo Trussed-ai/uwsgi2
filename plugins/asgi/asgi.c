@@ -39,6 +39,7 @@ static struct uwsgi_option asgi_options[] = {
 	{"asgi-no-eager", no_argument, 0, "start each request task through the event loop instead of running it at once", uwsgi_opt_true, &uasgi.no_eager, 0},
 	{"asgi-no-ws-open-log", no_argument, 0, "do not log a line when a WebSocket is accepted (its request line is logged when it closes)", uwsgi_opt_true, &uasgi.no_ws_open_log, 0},
 	{"asgi-no-write-batching", no_argument, 0, "write every response chunk and websocket message at once, instead of batching what the application sends in one turn of the event loop", uwsgi_opt_true, &uasgi.no_write_batching, 0},
+	{"asgi-write-timeout", required_argument, 0, "seconds a response can wait for the client to read any of it before the connection is dropped (default 60, 0 = never)", uwsgi_opt_set_int, &uasgi.write_timeout, 0},
 	{0, 0, 0, 0, 0, 0, 0},
 };
 
@@ -212,6 +213,12 @@ void asgi_sweep() {
 		struct asgi_conn *c = &uasgi.conns[i];
 		if (c->state == ASGI_HEAD && c->deadline && now > c->deadline) {
 			asgi_conn_drop(c);
+		}
+		else if (c->state == ASGI_ACTIVE && c->writing && c->write_deadline && now > c->write_deadline) {
+			uwsgi_log("[asgi] %.*s has not read any of its response for %d seconds: closing the connection\n", c->wsgi_req->remote_addr_len, c->wsgi_req->remote_addr, uasgi.write_timeout);
+			c->disconnected = 1;
+			c->wsgi_req->write_errors++;
+			asgi_request_finish(c, 1);
 		}
 		else if (c->state == ASGI_ACTIVE && c->ws) {
 			asgi_ws_tick(c, now);
@@ -494,6 +501,7 @@ static void asgi_loop() {
 	uasgi.s_uasgi = asgi_intern("uasgi");
 	uasgi.s_start_time = asgi_intern("start_time");
 	uasgi.s_websocket_http_response = asgi_intern("websocket.http.response");
+	uasgi.s_http_response_pathsend = asgi_intern("http.response.pathsend");
 
 	// the default clock (unix) and realtime are Unix time already
 	uasgi.clock_not_unix = strcmp(uwsgi.clock->name, "unix") && strcmp(uwsgi.clock->name, "realtime");
@@ -505,6 +513,7 @@ static void asgi_loop() {
 		struct asgi_conn *c = &uasgi.conns[i];
 		c->id = i;
 		c->fd = -1;
+		c->file_fd = -1;
 		c->read_cb = asgi_callable_new(ASGI_CB_READ, c);
 		c->write_cb = asgi_callable_new(ASGI_CB_WRITE, c);
 		if (!c->read_cb || !c->write_cb)
@@ -558,6 +567,8 @@ static void asgi_loop() {
 					) {
 					uwsgi_tcp_nodelay(uwsgi_sock->fd);
 				}
+				// uWSGI's own responses (static files...) are written by the engine
+				asgi_conn_hook_socket(uwsgi_sock);
 				asgi_listeners[asgi_listeners_cnt].uwsgi_sock = uwsgi_sock;
 				asgi_listeners[asgi_listeners_cnt].cb = cb;
 				asgi_listeners_cnt++;
@@ -631,6 +642,8 @@ static void asgi_init_apps() {
 static void asgi_on_load() {
 	uasgi.app_id = -1;
 	uasgi.epfd = -1;
+	// options are parsed after on_load
+	uasgi.write_timeout = 60;
 	uwsgi_register_loop((char *) "asgi", asgi_loop);
 }
 

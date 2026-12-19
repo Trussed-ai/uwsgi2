@@ -32,8 +32,15 @@ PORT = int(os.environ.get('ASGI_TEST_PORT', '7411'))
 class Client:
     """One HTTP/1.x connection with a response reader that keeps what it over-reads."""
 
-    def __init__(self, timeout=10):
-        self.sock = socket.create_connection(('127.0.0.1', PORT), timeout=timeout)
+    def __init__(self, timeout=10, rcvbuf=None):
+        if rcvbuf:
+            # a small receive window: the server's socket fills up as soon as the client stops reading
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+            self.sock.settimeout(timeout)
+            self.sock.connect(('127.0.0.1', PORT))
+        else:
+            self.sock = socket.create_connection(('127.0.0.1', PORT), timeout=timeout)
         # small writes in a row must not wait for the server's delayed ACK
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buf = b''
@@ -1314,6 +1321,267 @@ class WebSocketDefaultLogTest(WebSocketTestCase):
         ws.recv_close()
         self.assertEqual(len(wait_log(server, 'GET /ws/echo?t=quiet => generated')), 1)
         self.assertEqual(wait_log(server, 'WebSocket opened', timeout=0.3), [])
+
+
+def make_files(directory):
+    """Files of random bytes: small (inline), big (more than a socket buffer takes) and empty."""
+    files = {}
+    for name, size in (('small.bin', 1000), ('big.bin', 8 * 1024 * 1024 + 7), ('empty.bin', 0)):
+        data = os.urandom(size)
+        with open(os.path.join(directory, name), 'wb') as f:
+            f.write(data)
+        files[name] = data
+    return files
+
+
+def read_until_closed(client):
+    """Everything the server sends until it closes the connection."""
+    while True:
+        try:
+            if not client._fill():
+                break
+        except ConnectionError:
+            break
+    data, client.buf = client.buf, b''
+    return data
+
+
+class FileTestCase(unittest.TestCase):
+    server = None
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+        for name in os.listdir(cls.dir):
+            os.unlink(os.path.join(cls.dir, name))
+        os.rmdir(cls.dir)
+
+    def tearDown(self):
+        status, _, body = get('/')
+        self.assertEqual((status, body), (200, b'Hello, world!'))
+
+    def client(self, **kwargs):
+        client = Client(**kwargs)
+        self.addCleanup(client.close)
+        return client
+
+    def events(self):
+        return json.loads(get('/events')[2])
+
+
+class PathsendTest(FileTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix='uwsgi-asgi-files-')
+        cls.files = make_files(cls.dir)
+        cls.server = Server()
+
+    def url(self, name, extra=''):
+        return '/pathsend?file=%s%s' % (os.path.join(self.dir, name), extra)
+
+    def test_extension(self):
+        scope = json.loads(get('/scope')[2])
+        self.assertEqual(sorted(scope['extensions']), ['http.response.pathsend', 'uasgi'])
+        self.assertEqual(scope['extensions']['http.response.pathsend'], {})
+
+    def test_files_and_keep_alive(self):
+        client = self.client()
+        for name in ('small.bin', 'empty.bin', 'big.bin', 'small.bin'):
+            status, headers, body = client.get(self.url(name))
+            self.assertEqual(status, 200)
+            self.assertEqual(headers['content-length'], [str(len(self.files[name]))])
+            self.assertEqual(body, self.files[name], name)
+        self.assertEqual(client.get('/')[2], b'Hello, world!')
+
+    def test_slow_reader(self):
+        client = self.client(rcvbuf=16384)
+        client.send(('GET %s HTTP/1.1\r\nHost: test\r\n\r\n' % self.url('big.bin')).encode())
+        # the socket fills up: the rest is sent when the client reads again
+        time.sleep(0.5)
+        status, _, body = client.read_response()
+        self.assertEqual(status, 200)
+        self.assertTrue(body == self.files['big.bin'])
+        self.assertEqual(client.get('/')[2], b'Hello, world!')
+
+    def test_head(self):
+        client = self.client()
+        client.send(('HEAD %s HTTP/1.1\r\nHost: test\r\n\r\n' % self.url('big.bin')).encode())
+        status, headers, _ = client.read_response(head_only=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers['content-length'], [str(len(self.files['big.bin']))])
+        # nothing follows the head
+        self.assertEqual(client.get('/')[2], b'Hello, world!')
+
+    def test_missing_file_is_a_500(self):
+        get('/events/clear')
+        client = self.client()
+        status, _, body = client.get(self.url('nope.bin'))
+        self.assertEqual((status, body), (500, b'Internal Server Error'))
+        self.assertTrue(client.closed_by_server())
+        self.assertIn('pathsend raised FileNotFoundError', self.events())
+
+    def test_directory_is_refused(self):
+        get('/events/clear')
+        status, _, _ = get('/pathsend?file=%s' % self.dir)
+        self.assertEqual(status, 500)
+        self.assertIn('pathsend raised IsADirectoryError', self.events())
+
+    def test_chunked(self):
+        client = self.client()
+        for name in ('small.bin', 'big.bin', 'empty.bin'):
+            status, headers, body = client.get(self.url(name, '&chunked=1'))
+            self.assertEqual(headers['transfer-encoding'], ['chunked'])
+            self.assertNotIn('content-length', headers)
+            self.assertTrue(body == self.files[name], name)
+        self.assertEqual(client.get('/')[2], b'Hello, world!')
+
+    def test_content_length_of_the_application(self):
+        client = self.client()
+        # shorter than the file: the file is cut there
+        for name in ('small.bin', 'big.bin'):
+            status, headers, body = client.get(self.url(name, '&cl=100'))
+            self.assertEqual((status, headers['content-length'], body), (200, ['100'], self.files[name][:100]))
+        self.assertEqual(client.get('/')[2], b'Hello, world!')
+        # longer: the body ends short, and the connection with it
+        client = self.client()
+        client.send(('GET %s HTTP/1.1\r\nHost: test\r\n\r\n' % self.url('small.bin', '&cl=2000')).encode())
+        status, headers, = client.read_head()[1:]
+        self.assertEqual((status, headers['content-length'], headers['connection']), (200, ['2000'], ['close']))
+        self.assertEqual(read_until_closed(client), self.files['small.bin'])
+
+    def test_relative_path(self):
+        # relative to the worker's directory (--chdir)
+        with open(os.path.join(HERE, 'apps.py'), 'rb') as f:
+            expected = f.read()
+        self.assertEqual(get('/pathsend?file=apps.py')[2], expected)
+
+    def test_not_modified_has_no_body(self):
+        client = self.client()
+        status, _, body = client.get(self.url('small.bin', '&status=304'))
+        self.assertEqual((status, body), (304, b''))
+        self.assertEqual(client.get('/')[2], b'Hello, world!')
+
+    def test_starlette(self):
+        get('/events/clear')
+        client = self.client()
+        status, headers, body = client.get('/starlette/static/apps.py')
+        if status == 501:
+            self.skipTest('starlette is not installed')
+        with open(os.path.join(HERE, 'apps.py'), 'rb') as f:
+            expected = f.read()
+        self.assertEqual((status, body), (200, expected))
+        self.assertEqual(self.events(), ['starlette sent http.response.start', 'starlette sent http.response.pathsend'])
+        # its conditional requests and HEAD do without the file
+        etag = headers['etag'][0]
+        status, _, body = client.get('/starlette/static/apps.py', 'If-None-Match: %s\r\n' % etag)
+        self.assertEqual((status, body), (304, b''))
+        client.send(b'HEAD /starlette/static/apps.py HTTP/1.1\r\nHost: test\r\n\r\n')
+        status, headers, _ = client.read_response(head_only=True)
+        self.assertEqual((status, headers['content-length']), (200, [str(len(expected))]))
+        # FileResponse
+        status, _, body = client.get('/starlette/file?file=%s' % os.path.join(self.dir, 'big.bin'))
+        self.assertTrue((status, body) == (200, self.files['big.bin']))
+
+
+class StaticMapTest(FileTestCase):
+    """uWSGI's static file serving, written by the engine."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(prefix='uwsgi-asgi-static-')
+        cls.files = make_files(cls.dir)
+        with open(os.path.join(cls.dir, 'app.js'), 'wb') as f:
+            f.write(b'console.log("plain");\n')
+        with open(os.path.join(cls.dir, 'app.js.gz'), 'wb') as f:
+            f.write(b'pretend this is gzip')
+        cls.server = Server(
+            '--static-map', '/static=%s' % cls.dir,
+            '--honour-range',
+            '--static-gzip-all',
+            # the engine does not hand its connections to offload threads
+            '--offload-threads', '1',
+            '--asgi-write-timeout', '2',
+        )  # fmt: skip
+
+    def test_files_keep_alive_and_log(self):
+        client = self.client()
+        for name in ('small.bin', 'empty.bin', 'big.bin', 'small.bin'):
+            status, headers, body = client.get('/static/' + name)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers['content-length'], [str(len(self.files[name]))])
+            self.assertTrue(body == self.files[name], name)
+        self.assertEqual(client.get('/')[2], b'Hello, world!')
+        line = wait_log(self.server, 'GET /static/big.bin =>')[-1]
+        self.assertIn('generated %d bytes' % len(self.files['big.bin']), line)
+        self.assertIn('(HTTP/1.1 200)', line)
+
+    def test_slow_reader(self):
+        client = self.client(rcvbuf=16384)
+        client.send(b'GET /static/big.bin HTTP/1.1\r\nHost: test\r\n\r\n')
+        time.sleep(0.5)
+        status, _, body = client.read_response()
+        self.assertEqual(status, 200)
+        self.assertTrue(body == self.files['big.bin'])
+        self.assertEqual(client.get('/')[2], b'Hello, world!')
+
+    def test_head(self):
+        client = self.client()
+        client.send(b'HEAD /static/big.bin HTTP/1.1\r\nHost: test\r\n\r\n')
+        status, headers, _ = client.read_response(head_only=True)
+        self.assertEqual((status, headers['content-length']), (200, [str(len(self.files['big.bin']))]))
+        self.assertEqual(client.get('/')[2], b'Hello, world!')
+
+    def test_not_modified(self):
+        client = self.client()
+        status, _, body = client.get('/static/small.bin', 'If-Modified-Since: Fri, 01 Jan 2100 00:00:00 GMT\r\n')
+        self.assertEqual((status, body), (304, b''))
+        self.assertEqual(client.get('/')[2], b'Hello, world!')
+
+    def test_ranges(self):
+        client = self.client()
+        status, headers, body = client.get('/static/big.bin', 'Range: bytes=1000-1999\r\n')
+        self.assertEqual((status, body), (206, self.files['big.bin'][1000:2000]))
+        self.assertEqual(headers['content-range'], ['bytes 1000-1999/%d' % len(self.files['big.bin'])])
+        status, _, body = client.get('/static/big.bin', 'Range: bytes=100000-\r\n')
+        self.assertTrue((status, body) == (206, self.files['big.bin'][100000:]))
+        # unsatisfiable: no body, and the connection goes on
+        status, headers, body = client.get('/static/small.bin', 'Range: bytes=5000-\r\n')
+        self.assertEqual((status, headers['content-length'], body), (416, ['0'], b''))
+        self.assertEqual(client.get('/')[2], b'Hello, world!')
+
+    def test_missing_file_goes_to_the_application(self):
+        # a single-page application's routes are not files
+        self.assertEqual(get('/static/settings/profile')[:3:2], (404, b'not found'))
+
+    def test_pipelined(self):
+        client = self.client()
+        client.send(b'GET /static/small.bin HTTP/1.1\r\nHost: test\r\n\r\nGET / HTTP/1.1\r\nHost: test\r\n\r\nGET /static/app.js HTTP/1.1\r\nHost: test\r\n\r\n')
+        self.assertEqual(client.read_response()[2], self.files['small.bin'])
+        self.assertEqual(client.read_response()[2], b'Hello, world!')
+        self.assertEqual(client.read_response()[2], b'console.log("plain");\n')
+
+    def test_precompressed_variant(self):
+        client = self.client()
+        status, headers, body = client.get('/static/app.js', 'Accept-Encoding: gzip, br\r\n')
+        self.assertEqual((status, headers['content-encoding'], body), (200, ['gzip'], b'pretend this is gzip'))
+        status, headers, body = client.get('/static/app.js')
+        self.assertEqual((status, body), (200, b'console.log("plain");\n'))
+        self.assertNotIn('content-encoding', headers)
+
+    def test_connection_close(self):
+        client = self.client()
+        status, _, body = client.get('/static/small.bin', 'Connection: close\r\n')
+        self.assertEqual((status, body), (200, self.files['small.bin']))
+        self.assertTrue(client.closed_by_server())
+
+    def test_client_that_stops_reading(self):
+        client = self.client(rcvbuf=16384)
+        client.send(b'GET /static/big.bin HTTP/1.1\r\nHost: test\r\n\r\n')
+        # --asgi-write-timeout 2
+        self.assertTrue(wait_log(self.server, 'has not read any of its response for 2 seconds', timeout=6))
+        received = read_until_closed(client)
+        self.assertLess(len(received), len(self.files['big.bin']))
+
 
 
 class AsgiLifecycleTest(WebSocketTestCase):

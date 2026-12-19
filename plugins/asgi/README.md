@@ -52,6 +52,7 @@ them.
 | `--asgi-forwarded-allow-ips LIST` | proxies whose `X-Forwarded-For` and `X-Forwarded-Proto` are trusted (see [Proxy headers](#proxy-headers)) |
 | `--asgi-no-proxy-headers` | ignore `X-Forwarded-For` and `X-Forwarded-Proto` |
 | `--asgi-no-write-batching` | write every response chunk and WebSocket message at once (see [Write batching](#write-batching)) |
+| `--asgi-write-timeout SECONDS` | drop a connection whose client has not read any of its response for that long (default 60, 0: never) |
 | `--asgi-no-ws-open-log` | no log line when a WebSocket opens (see [Logging](#logging)) |
 | `--asgi-no-eager` | start request tasks through the event loop, even on Python 3.12 or newer |
 | `--asgi-loop-poll` | let the event loop watch every connection (`add_reader`/`add_writer`) instead of the engine's own epoll set: slower, for debugging |
@@ -87,9 +88,12 @@ default 1024), `--websockets-ping-freq` (seconds, default 30) and
   `http.disconnect`. The application may go on working after its response
   is complete: its `send()` and `receive()` become no-ops and
   `http.disconnect`.
-- An application that fails before starting its response gets a 500 sent
-  for it. One that fails in the middle of a response gets its connection
-  closed.
+- An application that fails before any of its response was written gets a
+  500 sent for it (`http.response.start` alone writes nothing: the head
+  leaves with the first body message). One that fails in the middle of a
+  response gets its connection closed.
+- **Write timeout:** a connection whose client reads none of what is queued
+  for it for `--asgi-write-timeout` seconds (default 60) is dropped.
 
 ## WebSockets
 
@@ -151,6 +155,7 @@ nginx sends. A trusted `X-Forwarded-Proto` overrides it (see
 |---|---|---|
 | `uasgi` | HTTP, WebSocket | the engine's own data about the request, see below |
 | `websocket.http.response` | WebSocket | `{}`: the handshake can be answered with an HTTP response, sent as `websocket.http.response.start` and `websocket.http.response.body` |
+| `http.response.pathsend` | HTTP | `{}`: the body can be a file, sent as `{'type': 'http.response.pathsend', 'path': ...}`, see [Files](#files) |
 
 `scope['extensions']['uasgi']`:
 
@@ -167,6 +172,63 @@ async def app(scope, receive, send):
     if uasgi:
         elapsed = time.time() - uasgi['start_time']
 ```
+
+## Files
+
+### `http.response.pathsend`
+
+After `http.response.start`, `{'type': 'http.response.pathsend', 'path': path}`
+makes the file the whole body of the response. Starlette's `FileResponse`
+and `StaticFiles` (FastAPI's too) use it by themselves when the extension is
+there; under a server without it they read the file in chunks, in threads.
+
+- **Path:** absolute, or relative to the worker's directory (`--chdir`),
+  `str`, `bytes` or path-like.
+- **Errors:** the file is opened by `send()`, which raises `OSError` when it
+  can't be (`FileNotFoundError`, `IsADirectoryError`...). Nothing of the
+  response is written yet, so an application that lets the error through
+  gets a 500.
+- **Headers:** the engine adds `Content-Length` (the file's size) when the
+  application didn't set one, also for `HEAD`. If the application's
+  `Content-Length` is smaller, the file is cut there. If it's bigger, the
+  body ends short and the connection is closed. With
+  `Transfer-Encoding: chunked`, the file is sent as one chunk.
+- `send()` returns at once: the engine owns the file and closes it when it
+  has been sent. `HEAD`, 204 and 304 responses don't touch it.
+
+### Static files (`static-map`)
+
+uWSGI's own static file serving works under the engine: `--static-map`,
+`--static-map2`, `--check-static`, `--static-index`, with their companions
+(`--static-gzip*` for precompressed `.gz`/`.br` variants, `--static-expires*`,
+`--honour-range` for `Range` requests, `--mimefile`...). uWSGI answers a GET
+or HEAD for an existing file itself and the application never sees it. It
+sends `Last-Modified` and answers `If-Modified-Since` with a 304, but has no
+`ETag`s (Starlette's `StaticFiles` has both). Any other request,
+including a path that matches no file, goes to the application. That
+suits a single-page application's bundle: `--static-map /static=dist` serves
+the files, and the application answers the pages (`index.html`) of the
+paths that aren't files.
+
+uWSGI writes those responses through the engine's connections: keep-alive,
+pipelining, the request log (`via sendfile()`) and the write timeout work as
+for the application's responses. `--offload-threads` is not used by the
+engine's sockets (an offload thread would take the connection away from the
+engine).
+
+### How files are sent
+
+- A file of up to 32 KB is read into the output buffer and leaves with the
+  response head in one system call.
+- A bigger one goes from the page cache to the socket with `sendfile()`,
+  the head first (with `MSG_MORE`, so they share a packet). A connection
+  sends at most 4 MB of a file per turn of the event loop; when the client
+  is slow, the rest goes as the socket takes it.
+- **Disk reads block:** `sendfile()` never waits for the socket, but a part
+  of the file that isn't in the page cache is read from the disk while the
+  worker waits, like with `read()`. Files that are served often stay in the
+  page cache; behind nginx, nginx serving the files itself (or
+  `X-Accel-Redirect`) avoids the question.
 
 ## Proxy headers
 
@@ -274,8 +336,8 @@ uwsgi.get_logvar('request_id')                  # b'...' or None
 ## Not supported
 
 HTTP/2, TLS on uWSGI's own sockets, permessage-deflate, the
-`http.response.trailers`, `http.response.zerocopysend` and
-`http.response.pathsend` extensions, and the old uWSGI WebSocket API
+`http.response.trailers` and `http.response.zerocopysend` extensions,
+offload threads, and the old uWSGI WebSocket API
 (`uwsgi.websocket_handshake()` and friends) inside ASGI applications.
 
 ## Tests and benchmarks

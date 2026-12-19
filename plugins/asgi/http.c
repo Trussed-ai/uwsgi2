@@ -33,6 +33,26 @@ static int asgi_has_token(const char *value, size_t len, const char *token) {
 	return 0;
 }
 
+// a Content-Length value (UINT64_MAX when it is not a number)
+static uint64_t asgi_parse_length(const char *value, size_t len) {
+	uint64_t n = 0;
+	size_t i;
+	while (len > 0 && (value[0] == ' ' || value[0] == '\t')) {
+		value++;
+		len--;
+	}
+	while (len > 0 && (value[len - 1] == ' ' || value[len - 1] == '\t'))
+		len--;
+	if (!len)
+		return UINT64_MAX;
+	for (i = 0; i < len; i++) {
+		if (value[i] < '0' || value[i] > '9' || n > (UINT64_MAX - 9) / 10)
+			return UINT64_MAX;
+		n = n * 10 + (value[i] - '0');
+	}
+	return n;
+}
+
 static char *asgi_http_date() {
 	time_t now = uwsgi_now();
 	if (now != uasgi.date_at) {
@@ -393,6 +413,10 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 		PyObject *extensions = PyDict_New();
 		PyObject *ours = extensions ? PyDict_New() : NULL;
 		int failed = !ours || asgi_dict_set(ours, uasgi.s_start_time, PyFloat_FromDouble((double) ((int64_t) wsgi_req->start_of_request + uasgi.clock_offset) / 1e6)) || PyDict_SetItem(extensions, uasgi.s_uasgi, ours) || PyDict_SetItem(scope, uasgi.s_extensions, extensions);
+		// http.response.pathsend (an HTTP response's body can be a file)
+		if (!failed && !c->ws) {
+			failed = asgi_dict_set(extensions, uasgi.s_http_response_pathsend, PyDict_New());
+		}
 		Py_XDECREF(ours);
 		Py_XDECREF(extensions);
 		if (failed)
@@ -685,6 +709,7 @@ int asgi_http_add_headers(struct asgi_conn *c, PyObject *headers) {
 				// the headers that change what the server does
 				if (klen == 14 && !strncasecmp(key, "content-length", 14)) {
 					c->has_content_length = 1;
+					c->resp_cl = asgi_parse_length(value, vlen);
 				}
 				else if (klen == 17 && !strncasecmp(key, "transfer-encoding", 17)) {
 					if (asgi_has_token(value, vlen, "chunked"))
@@ -935,6 +960,153 @@ PyObject *asgi_http_send_body(struct asgi_conn *c, PyObject *message) {
 	return asgi_http_done();
 }
 
+/*
+	http.response.pathsend: the body of the response is the file at "path"
+	(relative paths are relative to the worker's current directory). The
+	file is opened here: an error (no such file...) is raised by send(),
+	and the response can still become a 500 (its head is not written yet).
+	send() does not wait for the file to be written: the engine owns it.
+*/
+PyObject *asgi_http_send_pathsend(struct asgi_conn *c, PyObject *message) {
+	struct wsgi_request *wsgi_req = c->wsgi_req;
+	struct stat st;
+	struct iovec iov[2];
+	int cnt = 0;
+	char chunk_head[24];
+	size_t head_len = 0, framing = 0;
+	const char *tail = NULL;
+	size_t tail_len = 0;
+	int err = 0;
+
+	if (!c->response_started) {
+		PyErr_SetString(PyExc_RuntimeError, "http.response.pathsend sent before http.response.start");
+		return NULL;
+	}
+	if (c->response_complete) {
+		PyErr_SetString(PyExc_RuntimeError, "the response is already complete");
+		return NULL;
+	}
+
+	PyObject *path = PyDict_GetItemWithError(message, uasgi.s_path);
+	if (!path) {
+		if (!PyErr_Occurred())
+			PyErr_SetString(PyExc_RuntimeError, "http.response.pathsend without a path");
+		return NULL;
+	}
+	PyObject *fspath = NULL;
+	if (!PyUnicode_FSConverter(path, &fspath))
+		return NULL;
+	// O_NONBLOCK: opening a FIFO must not wait (it is refused below)
+	int fd = open(PyBytes_AS_STRING(fspath), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+	Py_DECREF(fspath);
+	if (fd < 0)
+		err = errno;
+	else if (fstat(fd, &st))
+		err = errno;
+	else if (!S_ISREG(st.st_mode))
+		err = S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
+	if (err) {
+		if (fd > -1)
+			close(fd);
+		errno = err;
+		PyErr_SetFromErrnoWithFilenameObject(PyExc_OSError, path);
+		return NULL;
+	}
+
+	uint64_t len = st.st_size;
+	if (c->has_content_length && !c->chunked_out && c->resp_cl != len) {
+		if (c->resp_cl < len) {
+			len = c->resp_cl;
+		}
+		else {
+			// the body would end short: only the end of the connection can tell the client
+			uwsgi_log("[asgi] %.*s: the file has %llu bytes, its Content-Length says more\n", wsgi_req->uri_len, wsgi_req->uri, (unsigned long long) len);
+			c->keepalive = 0;
+		}
+	}
+
+	uwsgi.wsgi_req = wsgi_req;
+
+	// HEAD: the headers a GET would get, Content-Length included
+	if (!c->head_sent && c->head_only && !c->has_content_length && !c->chunked_out && wsgi_req->status >= 200 && wsgi_req->status != 204 && wsgi_req->status != 304) {
+		if (uwsgi_response_add_content_length(wsgi_req, len)) {
+			close(fd);
+			uwsgi_log("[asgi] unable to build the response headers\n");
+			asgi_request_finish(c, 1);
+			return asgi_http_done();
+		}
+		c->has_content_length = 1;
+		c->resp_cl = len;
+	}
+
+	if (!c->head_sent) {
+		if (asgi_http_finish_head(c, len, 0)) {
+			close(fd);
+			uwsgi_log("[asgi] unable to build the response headers\n");
+			asgi_request_finish(c, 1);
+			return asgi_http_done();
+		}
+		iov[cnt].iov_base = wsgi_req->headers->buf;
+		iov[cnt].iov_len = wsgi_req->headers->pos;
+		head_len = wsgi_req->headers->pos;
+		cnt++;
+		c->head_sent = 1;
+	}
+
+	if (c->no_body) {
+		len = 0;
+	}
+	else if (c->chunked_out) {
+		if (len > 0) {
+			iov[cnt].iov_base = chunk_head;
+			iov[cnt].iov_len = snprintf(chunk_head, sizeof(chunk_head), "%llx\r\n", (unsigned long long) len);
+			framing += iov[cnt].iov_len;
+			cnt++;
+			tail = "\r\n0\r\n\r\n";
+			tail_len = 7;
+		}
+		else {
+			tail = "0\r\n\r\n";
+			tail_len = 5;
+		}
+		framing += tail_len;
+	}
+
+	int lost;
+	if (!len) {
+		close(fd);
+		if (tail_len) {
+			iov[cnt].iov_base = (char *) tail;
+			iov[cnt].iov_len = tail_len;
+			cnt++;
+		}
+		lost = cnt ? asgi_conn_writev(c, iov, cnt) : asgi_conn_flush(c);
+	}
+	else {
+		// the head joins the file (in one system call when the file is small)
+		int i;
+		for (i = 0; i < cnt; i++) {
+			asgi_buf_append(&c->out, iov[i].iov_base, iov[i].iov_len);
+		}
+		lost = asgi_conn_send_file(c, fd, 1, 0, len, tail, tail_len);
+	}
+
+	wsgi_req->headers_size += head_len;
+	wsgi_req->response_size += len + framing;
+	wsgi_req->headers_sent = 1;
+	c->response_complete = 1;
+
+	if (lost) {
+		asgi_request_finish(c, 1);
+		return asgi_http_done();
+	}
+	// what is still queued (or the file) ends the request when it is written
+	if (asgi_buf_len(&c->out) == 0 && !c->sending_file) {
+		asgi_request_finish(c, 0);
+	}
+	return asgi_http_done();
+}
+
 PyObject *asgi_http_send(struct asgi_conn *c, uint64_t gen, PyObject *message) {
 	Py_ssize_t tlen = 0;
 
@@ -954,7 +1126,8 @@ PyObject *asgi_http_send(struct asgi_conn *c, uint64_t gen, PyObject *message) {
 
 	int is_start = tlen == 19 && !memcmp(t, "http.response.start", 19);
 	int is_body = tlen == 18 && !memcmp(t, "http.response.body", 18);
-	if (!is_start && !is_body) {
+	int is_pathsend = tlen == 22 && !memcmp(t, "http.response.pathsend", 22);
+	if (!is_start && !is_body && !is_pathsend) {
 		PyErr_Format(PyExc_RuntimeError, "unsupported ASGI message type: %U", type);
 		return NULL;
 	}
@@ -966,6 +1139,9 @@ PyObject *asgi_http_send(struct asgi_conn *c, uint64_t gen, PyObject *message) {
 
 	if (is_start) {
 		return asgi_http_send_start(c, message);
+	}
+	if (is_pathsend) {
+		return asgi_http_send_pathsend(c, message);
 	}
 	return asgi_http_send_body(c, message);
 }
@@ -1024,7 +1200,8 @@ fail:
 static void asgi_http_incomplete(struct asgi_conn *c) {
 	if (c->response_complete)
 		return;
-	if (!c->response_started) {
+	// http.response.start alone writes nothing: it can still become a 500
+	if (!c->head_sent) {
 		asgi_http_error_response(c, 500, "Internal Server Error", NULL, NULL);
 		return;
 	}
@@ -1094,12 +1271,80 @@ static void asgi_dispatch_context_reset(PyObject *token) {
 	PyErr_Restore(type, value, tb);
 }
 
+/*
+	uWSGI's static file serving (static-map, check-static...) has answered
+	the request while its variables were parsed: the response went through
+	the connection (asgi_conn_hook_socket), and the request is over once it
+	is written. The application is not called.
+*/
+static void asgi_http_static(struct asgi_conn *c) {
+	struct wsgi_request *wsgi_req = c->wsgi_req;
+	uint16_t vlen = 0;
+	char *v;
+
+	c->state = ASGI_ACTIVE;
+	c->deadline = 0;
+	c->is_static = 1;
+	uasgi.busy++;
+
+	c->http11 = wsgi_req->protocol_len == 8 && !memcmp(wsgi_req->protocol, "HTTP/1.1", 8);
+	c->keepalive = c->is_http && c->http11;
+	c->head_only = wsgi_req->method_len == 4 && !memcmp(wsgi_req->method, "HEAD", 4);
+	v = uwsgi_get_var(wsgi_req, "HTTP_CONNECTION", 15, &vlen);
+	if (v)
+		asgi_http_connection_header(c, v, vlen);
+	v = uwsgi_get_var(wsgi_req, "HTTP_TRANSFER_ENCODING", 22, &vlen);
+	if (v && c->is_http && asgi_has_token(v, vlen, "chunked"))
+		c->body_chunked = 1;
+
+	// a request body is not read: the connection cannot take another request after it
+	if (c->body_chunked || wsgi_req->post_cl > 0)
+		c->keepalive = 0;
+	else
+		c->body_complete = 1;
+
+	// what came along with the head is the next request
+	size_t remains = wsgi_req->proto_parser_remains;
+	wsgi_req->proto_parser_remains = 0;
+	if (remains > 0 && c->keepalive) {
+		if (asgi_buf_len(&c->carry) > 0)
+			asgi_buf_prepend(&c->carry, wsgi_req->proto_parser_remains_buf, remains);
+		else
+			asgi_buf_append(&c->carry, wsgi_req->proto_parser_remains_buf, remains);
+	}
+
+	// a response prepared but not written (HEAD, 416): it has no body
+	if (!wsgi_req->headers_sent && !wsgi_req->write_errors) {
+		if (!c->head_only && uwsgi_response_add_content_length(wsgi_req, 0))
+			wsgi_req->write_errors++;
+		else
+			uwsgi_response_write_headers_do(wsgi_req);
+	}
+
+	c->response_started = 1;
+	c->head_sent = 1;
+	c->response_complete = 1;
+
+	if (c->disconnected || wsgi_req->write_errors || asgi_conn_flush(c)) {
+		asgi_request_finish(c, 1);
+		return;
+	}
+	if (asgi_buf_len(&c->out) == 0 && !c->sending_file) {
+		asgi_request_finish(c, 0);
+	}
+}
+
 // a request head has been parsed: serve it
 void asgi_http_dispatch(struct asgi_conn *c) {
 	struct wsgi_request *wsgi_req = c->wsgi_req;
 
 	uwsgi.wsgi_req = wsgi_req;
 	if (uwsgi_parse_vars(wsgi_req)) {
+		// a static file was served: uWSGI prepared (or wrote) a response
+		if (wsgi_req->headers) {
+			asgi_http_static(c);
+			return;
+		}
 		asgi_conn_drop(c);
 		return;
 	}

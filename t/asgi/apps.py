@@ -329,6 +329,41 @@ async def app(scope, receive, send):
         start = scope['extensions']['uasgi']['start_time']
         await respond(send, json.dumps({'start': start, 'now': time.time()}).encode())
 
+    elif path == '/pathsend':
+        # the body is the file ?file= (absolute, or relative to the worker's directory),
+        # with ?cl= (a Content-Length of the application), ?chunked=1, ?status=
+        headers = [(b'content-type', b'application/octet-stream')]
+        if 'cl' in query:
+            headers.append((b'content-length', query['cl'].encode()))
+        if 'chunked' in query:
+            headers.append((b'transfer-encoding', b'chunked'))
+        await send({'type': 'http.response.start', 'status': int(query.get('status', 200)), 'headers': headers})
+        try:
+            await send({'type': 'http.response.pathsend', 'path': query['file']})
+        except OSError as e:
+            EVENTS.append('pathsend raised ' + type(e).__name__)
+            raise
+
+    elif path.startswith('/starlette/'):
+        # Starlette's StaticFiles (/starlette/static/<file of this directory>) and
+        # FileResponse (/starlette/file?file=): what they send is recorded
+        try:
+            from starlette.responses import FileResponse
+            from starlette.staticfiles import StaticFiles
+        except ImportError:
+            return await respond(send, b'no starlette', status=501)
+
+        async def recorded(message):
+            EVENTS.append('starlette sent ' + message['type'])
+            await send(message)
+
+        if path == '/starlette/file':
+            response = FileResponse(query['file'])
+            return await response(scope, receive, recorded)
+        static = StaticFiles(directory=os.path.dirname(os.path.abspath(__file__)))
+        inner = dict(scope, path=path[len('/starlette/static') :], root_path='')
+        return await static(inner, receive, recorded)
+
     elif path == '/to-thread':
         # which of anyio's worker threads runs the call: a thread-local number per thread
         try:

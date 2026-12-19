@@ -54,6 +54,15 @@ extern struct uwsgi_python up;
 // bigger writes are not copied: they go out at once, after what is batched
 #define ASGI_BATCH_DIRECT	(8 * 1024)
 
+/*
+	Files (http.response.pathsend, static-map): a small one is read into the
+	output buffer and leaves with the response head in one system call; a
+	bigger one goes from the page cache to the socket with sendfile().
+*/
+#define ASGI_FILE_INLINE	(32 * 1024)
+// a connection sends at most this much of a file per turn of the event loop
+#define ASGI_FILE_BUDGET	(4 * 1024 * 1024)
+
 // websocket states
 // the handshake is not answered yet
 #define ASGI_WS_CONNECTING	1
@@ -133,7 +142,25 @@ struct asgi_conn {
 	unsigned int batched:1;
 	// on the list of connections to flush (uasgi.dirty)
 	unsigned int dirty:1;
+	// a file is being sent: it follows what is in out (file_* below)
+	unsigned int sending_file:1;
+	// sendfile() does not work for that file: it is read and written
+	unsigned int file_copy:1;
+	// the request was answered by uWSGI's static file serving
+	unsigned int is_static:1;
 	struct asgi_conn *next_dirty;
+
+	// the value of the application's Content-Length header (has_content_length)
+	uint64_t resp_cl;
+
+	// the file being sent: what is left of it, and the bytes that follow it
+	int file_fd;
+	uint64_t file_pos;
+	uint64_t file_left;
+	char file_tail[8];
+	uint8_t file_tail_len;
+	// seconds: a response whose writing makes no progress is dropped after it (0 = not writing)
+	time_t write_deadline;
 
 	// request body still to come (Content-Length framing)
 	uint64_t body_remaining;
@@ -206,6 +233,8 @@ struct uwsgi_asgi {
 	int no_proxy_headers;
 	int no_write_batching;
 	int no_ws_open_log;
+	// seconds without any progress in writing a response before the connection is dropped (0 = never)
+	int write_timeout;
 	// X-Forwarded-For and X-Forwarded-Proto are honoured from someone
 	int proxy_headers;
 
@@ -301,6 +330,7 @@ struct uwsgi_asgi {
 	PyObject *s_uasgi;
 	PyObject *s_start_time;
 	PyObject *s_websocket_http_response;
+	PyObject *s_http_response_pathsend;
 
 	// uWSGI's clock is not Unix time (--clock monotonic): Unix time minus the clock, in microseconds
 	int clock_not_unix;
@@ -333,6 +363,8 @@ void asgi_conn_hangup(struct asgi_conn *);
 void asgi_conn_process(struct asgi_conn *);
 void asgi_request_finish(struct asgi_conn *, int);
 void asgi_future_resolve(PyObject **, PyObject *);
+int asgi_conn_send_file(struct asgi_conn *, int, int, uint64_t, uint64_t, const char *, size_t);
+void asgi_conn_hook_socket(struct uwsgi_socket *);
 int asgi_buf_append(struct asgi_buf *, const char *, size_t);
 int asgi_buf_prepend(struct asgi_buf *, const char *, size_t);
 void asgi_buf_reset(struct asgi_buf *);
@@ -361,6 +393,7 @@ PyObject *asgi_http_send_start(struct asgi_conn *, PyObject *);
 PyObject *asgi_http_send_body(struct asgi_conn *, PyObject *);
 int asgi_http_add_headers(struct asgi_conn *, PyObject *);
 void asgi_http_error_response(struct asgi_conn *, int, char *, char *, char *);
+PyObject *asgi_http_send_pathsend(struct asgi_conn *, PyObject *);
 int asgi_bytes_view(PyObject *, char **, size_t *, Py_buffer *, int *);
 
 // ws.c
