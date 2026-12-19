@@ -21,6 +21,10 @@
 #   ws      WebSocket echo, 32-byte messages, 16 connections sending 50 at a time
 #   ws1     WebSocket echo, 32-byte messages, 64 connections, one at a time (ping-pong)
 #   ws16k   WebSocket echo, 16 KB messages, 16 connections sending 4 at a time
+#   asset   GET of an 8 KB static file (fastapi only: StaticFiles, like a bundled frontend)
+#   bundle  GET of a 3.3 MB static file (fastapi only), the size of a frontend's JS bundle
+#   spa     GET of a page of the single-page application: index.html by FileResponse (fastapi only)
+#           (the file cases are left out of the default CASES)
 #
 # Applications (APPS, default "hello"):
 #   hello    hello.py, a bare ASGI application
@@ -29,7 +33,9 @@
 # Environment:
 #   VIA, CASES, APPS
 #   SERVERS     what to compare, the first one is the reference (default "uvicorn granian engine"):
-#               uvicorn, granian, engine, engine-nobatch (the engine with --asgi-no-write-batching)
+#               uvicorn, granian, engine, engine-nobatch (the engine with --asgi-no-write-batching),
+#               engine-static (the engine with --static-map /static=...: uWSGI serves the files,
+#               the application only the pages of spa)
 #   NGINX       nginx binary (default: the one in PATH, else /usr/sbin/nginx)
 #   WRK         wrk binary (default: .tools/wrk in the repository)
 #   VENV        virtualenv with the packages of requirements.txt (default: .tools/bench-venv
@@ -78,6 +84,12 @@ case "$VIA" in *nginx*) [ -x "$NGINX" ] || { echo "missing: $NGINX" >&2; exit 1;
 TMP=$(mktemp -d)
 RESULTS=${OUT:-$TMP/results}
 : >"$RESULTS"
+
+# the static files of the file cases
+mkdir -p "$TMP/static/assets"
+head -c 1200 /dev/urandom | base64 -w 100 | sed '1i <!doctype html>' >"$TMP/static/index.html"
+head -c 6000 /dev/urandom | base64 -w 100 >"$TMP/static/assets/app.css"
+head -c 2500000 /dev/urandom | base64 -w 100 >"$TMP/static/assets/index.js"
 BACKEND_PID=
 NGINX_RUNNING=
 
@@ -173,6 +185,9 @@ route() {
 	fastapi:post) echo /completion ;;
 	fastapi:stream) echo /stream ;;
 	fastapi:ws*) echo /ws ;;
+	fastapi:asset) echo /static/assets/app.css ;;
+	fastapi:bundle) echo /static/assets/index.js ;;
+	fastapi:spa) echo /static/settings/profile ;;
 	esac
 }
 
@@ -206,6 +221,7 @@ start_backend() {
 		case "$1" in
 		engine) ;;
 		engine-nobatch) cmd+=(--asgi-no-write-batching) ;;
+		engine-static) cmd+=(--static-map "/static=$TMP/static") ;;
 		*) echo "unknown server: $1" >&2; return 1 ;;
 		esac
 	else
@@ -213,7 +229,7 @@ start_backend() {
 	fi
 	# taskset execs the server: $! is the server itself
 	[ "$PIN" = 1 ] && cmd=(taskset -c 0 "${cmd[@]}")
-	ACCESS_LOG=$ACCESS_LOG "${cmd[@]}" >"$TMP/backend.log" 2>&1 &
+	BENCH_STATIC_DIR=$TMP/static ACCESS_LOG=$ACCESS_LOG "${cmd[@]}" >"$TMP/backend.log" 2>&1 &
 	BACKEND_PID=$!
 	for _ in $(seq 100); do
 		if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
@@ -328,6 +344,9 @@ run_cases() {
 	local cpus=3 name
 	[ "$1" = direct ] && cpus=2-3
 	for name in $CASES; do
+		case "$2:$name" in
+		hello:asset | hello:bundle | hello:spa) continue ;;
+		esac
 		case "$name" in
 		close) [ "$1" = direct ] && measure_wrk "$1" "$2" "$name" "$3" "$cpus" ;;
 		ws*) measure_ws "$1" "$2" "$name" "$3" "$cpus" ;;
@@ -373,7 +392,7 @@ awk -F'\t' -v servers="$SERVERS" '
 		if ($11 != "-") bad[key] = 1
 	}
 	function mean(a, key, s) { return cnt[key, s] ? a[key, s] / cnt[key, s] : 0 }
-	function short(name) { return name == "engine-nobatch" ? "nobatch" : name }
+	function short(name) { return name == "engine-nobatch" ? "nobatch" : name == "engine-static" ? "static" : name }
 	END {
 		line = sprintf("  %-10s %-7s %-6s", "", "", "")
 		for (j = 1; j <= ns; j++) line = line sprintf(" %9s", short(srv[j]))

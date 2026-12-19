@@ -13,6 +13,8 @@ VIA=direct CASES="get ws" t/asgi/bench/bench.sh
 APPS="hello fastapi" OUT=results.tsv t/asgi/bench/bench.sh
 SERVERS="uvicorn engine-nobatch engine" t/asgi/bench/bench.sh   # write batching off and on
 ACCESS_LOG=1 t/asgi/bench/bench.sh     # every server logs every request, its own way
+# static files of a bundled frontend: StaticFiles (pathsend where the server has it) and static-map
+APPS=fastapi CASES="asset bundle spa" SERVERS="uvicorn granian engine engine-static" t/asgi/bench/bench.sh
 ```
 
 The header of `bench.sh` lists the paths, cases and environment variables.
@@ -24,7 +26,7 @@ makes (or another one with the packages of `requirements.txt`, as `VENV`).
 |---|---|
 | `bench.sh` | starts the servers and a private nginx, runs the cases, prints a summary |
 | `hello.py` | the bare ASGI application: `/`, `/echo` (body echo), `/stream` (20 chunks), WebSocket echo |
-| `fastapi_app.py` | the same through FastAPI: `/json`, `/completion`, `/stream`, `/ws` |
+| `fastapi_app.py` | the same through FastAPI: `/json`, `/completion`, `/stream`, `/ws`, and `/static/...` (StaticFiles with an `index.html` fallback, like a single-page application bundled with its API) |
 | `requirements.txt`, `setup_venv.sh` | the benchmark's virtualenv: uvicorn and FastAPI as the aggregator pins them, Granian |
 | `run_uvicorn.py` | uvicorn the way the baseline runs it: `module:app PORT` or `module:app /path.sock` |
 | `post.lua` | wrk script: a 2 KB chat-completion-like JSON POST |
@@ -39,3 +41,9 @@ Pinning gives every server one CPU. Granian runs its I/O on Rust threads
 next to the Python thread and, unpinned, uses about two CPUs per worker:
 `PIN=0` shows that, at the cost of servers, nginx and the client competing
 for CPUs.
+
+The file cases (`asset`, `bundle`, `spa`) serve files that `bench.sh` makes
+in its temporary directory. Starlette sends them with `http.response.pathsend`
+on the engine and on Granian, and reads them in 64 KB chunks in threads on
+uvicorn. `engine-static` serves `/static/` with uWSGI's `--static-map`, so the
+application only answers `spa`.

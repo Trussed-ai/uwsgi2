@@ -1,9 +1,15 @@
-"""A small FastAPI application for the benchmarks: JSON out, JSON in, a streamed response."""
+"""
+A small FastAPI application for the benchmarks: JSON out, JSON in, a streamed response,
+and static files from $BENCH_STATIC_DIR the way a bundled single-page application serves
+them (StaticFiles, and index.html for the paths without a dot).
+"""
 
 import asyncio
+import os
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 app = FastAPI()
@@ -56,3 +62,15 @@ async def websocket_echo(websocket: WebSocket):
                 await websocket.send_bytes(message['bytes'])
     except WebSocketDisconnect:
         pass
+
+
+STATIC_DIR = os.environ.get('BENCH_STATIC_DIR')
+if STATIC_DIR:
+    static = StaticFiles(directory=STATIC_DIR)
+
+    @app.get('/static/{full_path:path}', include_in_schema=False)
+    async def serve_static_files(request: Request, full_path: str):
+        if '.' not in full_path:
+            # the pages of the single-page application
+            return FileResponse(os.path.join(STATIC_DIR, 'index.html'))
+        return await static.get_response(full_path, request.scope)
