@@ -1,0 +1,42 @@
+"""A small FastAPI application for the benchmarks: JSON out, JSON in, a streamed response."""
+
+import asyncio
+
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+app = FastAPI()
+
+
+class Message(BaseModel):
+    role: str
+    content: str
+
+
+class Completion(BaseModel):
+    model: str
+    messages: list[Message]
+    stream: bool = False
+
+
+@app.get('/json')
+async def read_json():
+    return {'id': 1, 'object': 'thing', 'tags': ['a', 'b', 'c'], 'nested': {'ok': True}}
+
+
+@app.post('/completion')
+async def completion(body: Completion):
+    return {'model': body.model, 'count': len(body.messages), 'last': body.messages[-1].content[:20]}
+
+
+@app.get('/stream')
+async def stream(chunks: int = 20, delay: float = 0):
+    async def events():
+        for i in range(chunks):
+            yield 'data: {"index": %d, "delta": "token"}\n\n' % i
+            if delay:
+                await asyncio.sleep(delay)
+        yield 'data: [DONE]\n\n'
+
+    return StreamingResponse(events(), media_type='text/event-stream')

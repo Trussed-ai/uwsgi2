@@ -305,6 +305,17 @@ class AsgiTest(unittest.TestCase):
         self.assertEqual(body, b'aaabbbcccddd')
         self.assertGreater(time.time() - started, 0.15)
 
+    def test_small_chunks_are_not_delayed(self):
+        # without TCP_NODELAY every request of a keep-alive connection that is
+        # answered in several small writes waits ~40 ms for the client's delayed ACK
+        client = Client()
+        self.addCleanup(client.close)
+        client.get('/stream?n=20&size=40')
+        started = time.time()
+        for _ in range(10):
+            self.assertEqual(len(client.get('/stream?n=20&size=40')[2]), 800)
+        self.assertLess(time.time() - started, 0.2)
+
     def test_stream_http10_ends_with_the_connection(self):
         client = Client()
         self.addCleanup(client.close)

@@ -1,6 +1,7 @@
 """Bare ASGI apps used for the ASGI engine benchmarks and smoke tests."""
 
 BODY = b'Hello, world!'
+CHUNK = b'data: {"index": 0, "delta": "token"}\n\n'
 
 
 async def app(scope, receive, send):
@@ -13,6 +14,13 @@ async def app(scope, receive, send):
                 await send({'type': 'lifespan.shutdown.complete'})
                 return
     assert scope['type'] == 'http'
+    if scope['path'] == '/stream':
+        # a response without Content-Length, sent in 20 pieces
+        await send({'type': 'http.response.start', 'status': 200, 'headers': [(b'content-type', b'text/plain')]})
+        for _ in range(20):
+            await send({'type': 'http.response.body', 'body': CHUNK, 'more_body': True})
+        await send({'type': 'http.response.body', 'body': b''})
+        return
     await send(
         {
             'type': 'http.response.start',

@@ -391,6 +391,16 @@ static void asgi_loop() {
 				if (!cb)
 					uwsgi_pyexit;
 				((struct asgi_callable *) cb)->ptr = uwsgi_sock;
+				// responses are written in small pieces (headers, chunks): do not let
+				// Nagle's algorithm hold them back until the client's delayed ACK.
+				// Accepted connections inherit the option.
+				if (uwsgi_sock->family == AF_INET
+#ifdef AF_INET6
+					|| uwsgi_sock->family == AF_INET6
+#endif
+					) {
+					uwsgi_tcp_nodelay(uwsgi_sock->fd);
+				}
 				asgi_listeners[asgi_listeners_cnt].uwsgi_sock = uwsgi_sock;
 				asgi_listeners[asgi_listeners_cnt].cb = cb;
 				asgi_listeners_cnt++;
