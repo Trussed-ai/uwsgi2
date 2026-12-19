@@ -193,9 +193,20 @@ static void asgi_sweep_schedule() {
 }
 
 // once a second: drop the connections that wait too long for a request
+// how far uWSGI's clock is from Unix time, when it is another clock (kept current by the sweep)
+void asgi_clock_sync() {
+	if (!uasgi.clock_not_unix)
+		return;
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+	uasgi.clock_offset = (int64_t) tv.tv_sec * 1000000 + tv.tv_usec - (int64_t) uwsgi_micros();
+}
+
 void asgi_sweep() {
 	int i;
 	time_t now = uwsgi_now();
+
+	asgi_clock_sync();
 
 	for (i = 0; i < uasgi.nconns; i++) {
 		struct asgi_conn *c = &uasgi.conns[i];
@@ -480,6 +491,13 @@ static void asgi_loop() {
 	uasgi.s_subprotocol = asgi_intern("subprotocol");
 	uasgi.s_subprotocols = asgi_intern("subprotocols");
 	uasgi.s_extensions = asgi_intern("extensions");
+	uasgi.s_uwsgi = asgi_intern("uwsgi");
+	uasgi.s_start_time = asgi_intern("start_time");
+	uasgi.s_websocket_http_response = asgi_intern("websocket.http.response");
+
+	// the default clock (unix) and realtime are Unix time already
+	uasgi.clock_not_unix = strcmp(uwsgi.clock->name, "unix") && strcmp(uwsgi.clock->name, "realtime");
+	asgi_clock_sync();
 
 	uasgi.nconns = uwsgi.async;
 	uasgi.conns = uwsgi_calloc(sizeof(struct asgi_conn) * uasgi.nconns);

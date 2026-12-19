@@ -436,6 +436,28 @@ class AsgiTest(unittest.TestCase):
         self.assertEqual(client._exactly(5), b'aaa\r\n')
         self.assertLess(time.time() - started, 0.5)
 
+    def test_start_time_extension(self):
+        client = Client()
+        self.addCleanup(client.close)
+        # a fresh connection: the request starts when it is sent
+        sent = time.time()
+        times = json.loads(client.get('/start-time')[2])
+        self.assertTrue(sent - 0.05 <= times['start'] <= times['now'], (sent, times))
+        self.assertLess(times['now'] - times['start'], 0.2)
+        # a head that arrives slowly: from its first bytes
+        sent = time.time()
+        client.send(b'GET /start-time HTTP/1.1\r\n')
+        time.sleep(0.3)
+        client.send(b'Host: test\r\n\r\n')
+        times = json.loads(client.read_response()[2])
+        self.assertTrue(sent - 0.05 <= times['start'] <= sent + 0.05, (sent, times))
+        self.assertGreaterEqual(times['now'] - times['start'], 0.29)
+        # after an idle keep-alive connection: not from the end of the previous request
+        time.sleep(0.5)
+        sent = time.time()
+        times = json.loads(client.get('/start-time')[2])
+        self.assertTrue(sent - 0.05 <= times['start'] <= times['now'], (sent, times))
+
     def test_small_chunks_are_not_delayed(self):
         # without TCP_NODELAY every request of a keep-alive connection that is
         # answered in several small writes waits ~40 ms for the client's delayed ACK
@@ -690,7 +712,8 @@ class AsgiWebSocketTest(WebSocketTestCase):
         self.assertEqual(scope['query_string'], 'a=1')
         self.assertEqual(scope['http_version'], '1.1')
         self.assertEqual(scope['subprotocols'], ['chat', 'realtime'])
-        self.assertEqual(scope['extensions'], ['websocket.http.response'])
+        self.assertEqual(scope['extensions'], ['uwsgi', 'websocket.http.response'])
+        self.assertTrue(0 <= scope['start_age'] < 1, scope['start_age'])
         self.assertIn(['x-custom', 'yes'], scope['headers'])
         self.assertEqual(scope['state'], {'started': 'yes'})
         self.assertEqual(ws.recv_close(), (1000, ''))

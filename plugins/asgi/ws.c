@@ -105,11 +105,17 @@ int asgi_ws_scope(struct asgi_conn *c, PyObject *scope) {
 		return -1;
 
 	// the handshake can be answered with an HTTP response instead of being accepted
-	PyObject *extensions = Py_BuildValue("{s:{}}", "websocket.http.response");
-	if (!extensions)
+	PyObject *extensions = PyDict_GetItemWithError(scope, uasgi.s_extensions);
+	if (!extensions) {
+		if (!PyErr_Occurred())
+			PyErr_SetString(PyExc_RuntimeError, "the scope has no extensions");
 		return -1;
-	ret = PyDict_SetItem(scope, uasgi.s_extensions, extensions);
-	Py_DECREF(extensions);
+	}
+	PyObject *empty = PyDict_New();
+	if (!empty)
+		return -1;
+	ret = PyDict_SetItem(extensions, uasgi.s_websocket_http_response, empty);
+	Py_DECREF(empty);
 	return ret;
 }
 

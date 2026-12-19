@@ -296,6 +296,13 @@ struct uwsgi_asgi {
 	PyObject *s_subprotocol;
 	PyObject *s_subprotocols;
 	PyObject *s_extensions;
+	PyObject *s_uwsgi;
+	PyObject *s_start_time;
+	PyObject *s_websocket_http_response;
+
+	// uWSGI's clock is not Unix time (--clock monotonic): Unix time minus the clock, in microseconds
+	int clock_not_unix;
+	int64_t clock_offset;
 
 	time_t date_at;
 	char date[32];
@@ -382,6 +389,7 @@ void asgi_loop_close(void);
 void asgi_accept(struct uwsgi_socket *);
 void asgi_accept_resume(void);
 void asgi_sweep(void);
+void asgi_clock_sync(void);
 void asgi_poll(void);
 void asgi_stop(int);
 void asgi_check_stopped(void);
