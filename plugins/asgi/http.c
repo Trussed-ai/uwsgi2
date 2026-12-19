@@ -172,8 +172,13 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 		Py_DECREF(pair);
 	}
 
-	// a websocket handshake (RFC 6455 4.2.1)
-	c->ws = c->is_http && c->http11 && c->req_upgrade && c->req_conn_upgrade && wsgi_req->http_sec_websocket_key_len > 0 && wsgi_req->method_len == 3 && !memcmp(wsgi_req->method, "GET", 3);
+	/*
+		A websocket handshake (RFC 6455 4.2.1). On a uwsgi (or scgi) socket it
+		comes from a front end that tunnels the connection once it gets the
+		101, as nginx does with uwsgi_pass: what follows the head is frames,
+		like on an HTTP socket.
+	*/
+	c->ws = c->http11 && c->req_upgrade && c->req_conn_upgrade && wsgi_req->http_sec_websocket_key_len > 0 && wsgi_req->method_len == 3 && !memcmp(wsgi_req->method, "GET", 3);
 
 	PyObject *type = c->ws ? uasgi.s_websocket : uasgi.s_http;
 	Py_INCREF(type);

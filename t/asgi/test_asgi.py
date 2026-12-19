@@ -184,6 +184,31 @@ class WebSocket(Client):
         return struct.unpack('!H', payload[:2])[0], payload[2:].decode()
 
 
+class UwsgiWebSocket(WebSocket):
+    """A WebSocket handshake sent the way nginx's uwsgi_pass sends it: as a uwsgi packet."""
+
+    def __init__(self, port, path, extra_vars=(), timeout=10):
+        self.sock = socket.create_connection(('127.0.0.1', port), timeout=timeout)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.buf = b''
+        self.key = base64.b64encode(os.urandom(16)).decode()
+        self.send(uwsgi_packet(
+            ('REQUEST_METHOD', 'GET'), ('REQUEST_URI', path), ('PATH_INFO', path), ('QUERY_STRING', ''),
+            ('SERVER_PROTOCOL', 'HTTP/1.1'), ('REMOTE_ADDR', '203.0.113.7'), ('REMOTE_PORT', '40000'),
+            ('HTTP_HOST', 'test'), ('HTTP_UPGRADE', 'websocket'), ('HTTP_CONNECTION', 'Upgrade'),
+            ('HTTP_SEC_WEBSOCKET_KEY', self.key), ('HTTP_SEC_WEBSOCKET_VERSION', '13'), *extra_vars,
+        ))  # fmt: skip
+        _, self.status, self.headers = self.read_head()
+
+
+def uwsgi_packet(*pairs):
+    body = b''
+    for key, value in pairs:
+        key, value = key.encode(), value.encode()
+        body += struct.pack('<H', len(key)) + key + struct.pack('<H', len(value)) + value
+    return struct.pack('<BHB', 0, len(body), 0) + body
+
+
 def xor(payload, key):
     """Mask a big payload without a Python loop over its bytes."""
     size = len(payload)
@@ -954,6 +979,37 @@ class AsgiLifecycleTest(WebSocketTestCase):
         payload = os.urandom(2 * 1024 * 1024)
         client.send(b'POST /echo HTTP/1.1\r\nHost: test\r\nContent-Length: %d\r\n\r\n' % len(payload) + payload)
         self.assertEqual(client.read_response()[2], payload)
+
+    def test_uwsgi_protocol_socket(self):
+        # nginx's uwsgi_pass: one request per connection, the real client in REMOTE_ADDR,
+        # and a websocket tunnelled after the 101
+        uwsgi_port = PORT + 1
+        server = Server('--socket', '127.0.0.1:%d' % uwsgi_port)
+        self.addCleanup(server.stop)
+
+        client = Client()
+        self.addCleanup(client.close)
+        client.sock.close()
+        client.sock = socket.create_connection(('127.0.0.1', uwsgi_port), timeout=10)
+        client.send(uwsgi_packet(
+            ('REQUEST_METHOD', 'GET'), ('REQUEST_URI', '/scope'), ('PATH_INFO', '/scope'), ('QUERY_STRING', ''),
+            ('SERVER_PROTOCOL', 'HTTP/1.1'), ('REMOTE_ADDR', '203.0.113.7'), ('REMOTE_PORT', '40000'), ('HTTP_HOST', 'test'),
+        ))  # fmt: skip
+        status, headers, body = client.read_response()
+        self.assertEqual(json.loads(body)['client'], ['203.0.113.7', 40000])
+        # the end of the connection is the end of the response
+        self.assertTrue(client.closed_by_server())
+
+        ws = UwsgiWebSocket(uwsgi_port, '/ws/subprotocol', extra_vars=[('HTTP_SEC_WEBSOCKET_PROTOCOL', 'chat, realtime')])
+        self.addCleanup(ws.close)
+        self.assertEqual(ws.status, 101)
+        self.assertEqual(ws.headers['sec-websocket-accept'], [accept_key(ws.key)])
+        self.assertEqual(ws.headers['sec-websocket-protocol'], ['realtime'])
+        ws.text('over uwsgi')
+        self.assertEqual(ws.recv_frame(), (1, b'over uwsgi'))
+        ws.close_frame(1000)
+        self.assertEqual(ws.recv_close(), (1000, ''))
+        self.assertTrue(ws.closed_by_server())
 
     def test_websocket_keepalive(self):
         server = Server('--websockets-ping-freq', '1', '--websockets-pong-tolerance', '1')
