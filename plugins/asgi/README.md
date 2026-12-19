@@ -12,6 +12,9 @@ suspended, so there are no greenlets. The application can use the loop for
 its own I/O (HTTP clients, databases, `asyncio.create_task()`) as it would
 under any ASGI server.
 
+[DESIGN.md](DESIGN.md) explains how the engine works inside, the decisions
+behind it and what is still open.
+
 ## Building
 
 The plugin is built into the binary together with the python plugin:

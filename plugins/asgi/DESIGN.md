@@ -1,0 +1,349 @@
+# The asgi engine: design and history
+
+The [README](README.md) says how to build, run and configure the engine. This
+document says why it is built the way it is: what it is for, how it works
+inside, the rules the code relies on, the decisions taken and their
+reasons, what was measured, and what is still open. Read it before changing
+`plugins/asgi/` or the core code it depends on.
+
+## Why it exists
+
+Trussed AI's aggregator (an LLM gateway, FastAPI) runs under uWSGI, but
+uWSGI never sees its requests: a `python-worker-override`
+(`uwsgi_asyncworker.py` in the aggregator) hands the listening sockets to
+uvicorn with uvloop, and uWSGI is only the process manager, the cache and
+the mule host. The engine is an experiment: serve ASGI natively from
+uWSGI, so that one integrated server replaces uvicorn, httptools and the
+websockets library.
+
+The bar was set at the start: the engine is worth having if it is at least
+a little faster than uvicorn with uvloop. It is measured **per CPU core**,
+because it is meant to run as one worker process with one thread per core
+(see [Measurements](#measurements)).
+
+Status: the `asgi` branch of the Trussed-ai/uwsgi2 fork, based on
+`trussed/2.0.31`. Not deployed. A copy of the aggregator runs on it for
+comparison (`/home/web/tc-dp2` on the development machine). The control
+plane, which serves its own frontend from FastAPI, is the reason for
+`pathsend` and the `static-map` support.
+
+## How it works
+
+### One loop per worker
+
+- The engine is a uWSGI loop engine (`--asgi module:callable` selects it).
+  Each worker creates one asyncio event loop, uvloop when it can be
+  imported (`--asgi-loop`), and runs everything on it: the engine's own
+  callbacks, the application's coroutines, its outgoing connections, its
+  timers and its executor.
+- **No C stack is ever suspended.** Connections are accepted, parsed and
+  answered from loop callbacks; the application is a coroutine driven by an
+  asyncio Task. There is no greenlet or ugreen. The application's own
+  `await` is the only place where anything waits.
+- **The loop's life:** the lifespan startup runs with
+  `loop.run_until_complete()`, then the worker serves requests inside
+  `loop.run_until_complete(Serving.main())` (see `lifespan.c`), then the
+  lifespan shutdown runs, and the loop is closed the way `asyncio.run()`
+  closes it: leftover tasks cancelled and awaited, async generators and the
+  default executor shut down. The lifespan and closing code is Python source
+  embedded in `lifespan.c`, because it runs only twice in a worker's life.
+- **The serving phase has a main task**, as under `asyncio.run()`.
+  Libraries look for it: anyio ties its worker threads to it. Without one
+  (the engine used `run_forever()` at first), every `to_thread.run_sync()`
+  scanned all the tasks and tied its threads to the request's task, which
+  ended them with the request.
+
+### Connections and cores
+
+- A connection uses one uWSGI core (`struct wsgi_request`) for as long as it
+  is open; the requests of a keep-alive connection reuse it. So `--async`
+  (1024 by default under the engine) is the number of open connections a
+  worker can hold, idle keep-alive connections included.
+- Each core has a `struct asgi_conn` (`asgi.h`): the connection's state
+  (`ASGI_FREE`, `ASGI_HEAD` waiting for a request head, `ASGI_ACTIVE`
+  serving a request), its input and output buffers, and its flags.
+- `gen` numbers the requests of a connection. The `receive()` and `send()`
+  callables carry the `gen` of their request; once the request is over,
+  they are stale and become no-ops (`http.disconnect`), even if the core is
+  serving another request by then.
+- When every core holds a connection, the engine stops accepting and leaves
+  new connections in the kernel's listen queue until a core is free.
+
+### The poller
+
+- On Linux the engine keeps its own epoll set with the listening sockets and
+  all the connections, and registers that one descriptor with the event
+  loop (`add_reader`). One loop callback (`asgi_poll()`) takes the events of
+  every connection in one go. This saves the loop's bookkeeping and several
+  `epoll_ctl()` calls per connection: a few percent on keep-alive traffic,
+  up to 8% with a new connection per request.
+- `--asgi-loop-poll` (and systems without epoll) uses `add_reader` and
+  `add_writer` per connection instead. The tests run in both modes.
+- Listening sockets live in a static array (`asgi_listeners`, at most
+  `ASGI_MAX_LISTENERS`, 64); `asgi_poll()` tells them from connections by
+  address. Sockets beyond the limit are logged and not served.
+- libuv directly (uvloop exposes its `uv_loop_t`) was considered and left
+  out: it would need uWSGI built against the same libuv as uvloop, and the
+  loop glue turned out to be a small share of the cost.
+
+### Requests
+
+- **Parsing is uWSGI's.** The engine reads the socket itself and feeds the
+  bytes to uWSGI's HTTP parser (`uwsgi_proto_http_parser_feed()`, a core
+  addition), or lets the uwsgi-protocol parser read them. Then
+  `uwsgi_parse_vars()` fills the request as for any uWSGI request, so the
+  request log, accounting, `max-requests` and static files keep working.
+- **The scope is built from uWSGI's CGI-style variables.** So a header's
+  `-` and `_` cannot be told apart, repeated headers arrive joined with
+  `, `, and the request head is limited by `--buffer-size`.
+- **The application runs at once.** The request's task is started eagerly
+  (Python 3.12 or newer; `--asgi-no-eager` turns it off), so a request that
+  never really waits is read, run and answered inside one loop callback.
+  `receive()` and `send()` return an already completed awaitable when there
+  is nothing to wait for, and a future only when there is (no body yet, a
+  full socket).
+- **The current request** is kept in a context variable that the request's
+  task, and every task it starts, inherits. The engine sets uWSGI's
+  `current_wsgi_req` hook from it, so `uwsgi.*` functions
+  (`uwsgi.set_logvar()`...) act on the request of the running task. A task
+  that outlives its request gets `SystemError`.
+- **Proxy headers** follow uvicorn's `ProxyHeadersMiddleware`, so an
+  application sees the same scope under either server. The scheme comes
+  from the socket or from trusted proxies only: uWSGI's core copies
+  `X-Forwarded-Proto` into the request from anyone, and the engine does not
+  use that field.
+
+### Writing
+
+- **Writes go to the socket at once** (`asgi_conn_writev()`); only what the
+  socket refuses is queued in the connection's output buffer, and the
+  socket is then watched for writing. `send()` waits for the client (a
+  future) once 64 KB are queued (`ASGI_OUT_HIGH`).
+- **Write batching** (`asgi_conn_write()`): chunks and WebSocket messages
+  wait in the output buffer and leave together in one system call when the
+  application is about to wait in `receive()`, when its turn of the loop is
+  over (one `call_soon` callback per turn for all connections), when a write
+  that cannot wait comes (the last chunk, control frames), or at 32 KB.
+  Writes of 8 KB or more are not copied.
+- **The response head is written with the first body message**, not with
+  `http.response.start`. That is how the engine knows the body's framing
+  (Content-Length or chunked), and why an application that fails before
+  any body can still get a 500.
+- **Files** (`http.response.pathsend`, static files): up to 32 KB, read into
+  the output buffer and sent with the head in one system call; bigger,
+  `sendfile()` after the head (`MSG_MORE`), at most 4 MB per connection per
+  loop turn, resumed when the socket takes more.
+- **uWSGI's own response writers** (static files) write through the
+  connection: the engine installs its `proto_write`, `proto_write_headers`
+  and `proto_sendfile` on its sockets (`asgi_conn_hook_socket()`). Its
+  sockets never offload: an offload thread would take the connection away.
+- **Write timeout:** a connection whose client has read none of its queued
+  output for `--asgi-write-timeout` seconds (60) is dropped.
+
+### WebSockets
+
+- `core/websockets.c` is a codec without I/O: bytes in, events out
+  (message, ping, pong, close, protocol error), with its state per
+  connection. The engine and uWSGI's old blocking API
+  (`uwsgi.websocket_recv()`) both use it. The handshake does not need an
+  OpenSSL build.
+- Pings come from the engine's once-a-second sweep, so they do not depend on
+  the application reading. A closing handshake has a time limit, and a
+  stopping worker closes its WebSockets with 1012.
+- Messages that arrived before a connection ended stay readable by the
+  application after its core has been released.
+
+### Logging
+
+- A request is logged by `uwsgi_close_request()`, called from
+  `asgi_request_finish()` when its response is written (or the connection
+  is lost). The log is uWSGI's C logger: about 4 µs a line, against about
+  43 µs for uvicorn's access log.
+- A WebSocket gets a line when it opens and its request line when it
+  closes, with `ws_*` log variables for `--log-format`.
+
+### Stopping
+
+`SIGTERM`, `SIGINT` (with `--die-on-term`), `SIGHUP` and the recycling
+options (`max-requests`...) stop the worker gracefully: no new connections,
+idle ones closed, WebSockets told 1012, requests in flight finish, then the
+serving main task ends, the lifespan shutdown runs and the loop is closed.
+
+## Rules the code relies on
+
+Break one of these and something fails far from the change.
+
+- **Nothing in C waits.** The engine sets uWSGI's `wait_read_hook` and
+  `wait_write_hook` to fail: core code that would wait for a socket must
+  fail instead of blocking the loop. Core code that writes responses goes
+  through the engine's protocol hooks instead.
+- **Every callback holds the GIL;** the loop gives it up only while it waits
+  for events. A callback must never block: one blocked callback stalls every
+  connection of the worker.
+- **Flush before blocking.** Before `receive()` returns a future, batched
+  output is written; otherwise a client waits for a reply that is sitting in
+  the buffer.
+- **A file is the last part of a response.** Only its tail (the end of a
+  chunked body) follows it. The output buffer goes first, then the file,
+  then the tail.
+- **`uwsgi_close_request()` must not write.** The engine marks the headers
+  as sent before calling it, so core code never writes (blocking) at the end
+  of a request.
+- **Stale callables do nothing.** Check `gen` and the state before acting on
+  a connection from a callable or a future's callback.
+- **SIGPIPE is ignored** in the worker, as asyncio expects: uWSGI's own
+  handler would call `current_wsgi_req()` from a signal handler, which must
+  not run Python code.
+- **Header changes need a clean build.** uWSGI's build does not track header
+  dependencies for plugins: after editing `asgi.h` or `uwsgi.h`, delete
+  `plugins/*/*.o` first, or objects with different struct layouts get linked
+  together.
+
+## Changes outside the plugin
+
+- `proto/http.c`: `uwsgi_proto_http_parser_feed()`, to parse bytes the
+  parser did not read itself.
+- `core/writer.c`: `uwsgi_response_finalize_headers()`, to complete the
+  response headers without writing them.
+- `core/websockets.c`: the codec, and the blocking API rebuilt on it.
+- `plugins/python`: a new app type (`PYTHON_APP_TYPE_ASGI`): the Python
+  plugin only loads the callable, the engine serves it.
+- `uwsgi.h`, `core/utils.c`: the codec's types, the blocking API's decoder
+  state in `wsgi_request` (freed with the request), the parser feed's
+  declaration.
+- `buildconf/asgi.ini`: the build profile.
+
+## Decisions
+
+In order. The commit messages of the `asgi` branch have the details.
+
+1. **A callback-driven engine, not stack switching.** The first analysis
+   compared two designs. Design 1, an ASGI app type on the existing asyncio
+   plugin with greenlets, would have needed no core changes but inherited
+   every blocking path of the core and paid two Python calls per wait: a
+   proof of concept at best. Design 2 builds the scope after parsing, runs
+   the application as a Task, and finishes the request from its callbacks:
+   no C code suspends, at the cost of reworking parts of the core. Design 2
+   was chosen, on its own epoll set, with libuv only if profiling showed the
+   loop glue mattered (it did not).
+2. **Eager tasks and ready awaitables** are where the speed comes from: a
+   request that does not wait costs one loop callback.
+3. **`TCP_NODELAY` on every TCP socket.** Without it, a response written in
+   pieces waited about 40 ms for the client's delayed ACK.
+4. **WebSockets on a rewritten codec.** The old `core/websockets.c` was
+   blocking throughout and had protocol bugs (a process-wide fragment
+   buffer, empty pongs, no close codes, frame-only size limits). Fixing it
+   once, as a codec without I/O, fixed the old API too. permessage-deflate
+   was left out (uvicorn offers it); zlib is linked, so it can be added if
+   measurements ask for it.
+5. **The uwsgi protocol works, but `proxy_pass` is the recommended front.**
+   WebSockets work over `uwsgi_pass` (nginx tunnels after the 101), but a
+   uwsgi response has no length framing, so nginx never keeps a backend
+   connection alive: every request opens one. `proxy_pass` with upstream
+   keep-alive measured faster, and faster still over a unix socket.
+6. **Proxy headers as uvicorn applies them,** plus a `unix` trust entry
+   (uvicorn cannot apply them on unix sockets) so `proxy_pass` over a unix
+   socket keeps the real client address.
+7. **Measured per CPU core.** Benchmarks pin each server to one CPU. Granian
+   uses about two CPUs per worker (Rust I/O threads), so its unpinned
+   numbers are a side note. Request logging is off for every server unless
+   `ACCESS_LOG=1`.
+8. **Write batching on by default, switchable.** It only merges writes to
+   the same connection, and never waits for a timer or the network. A
+   request/response exchange is written exactly when it was before. The one
+   behaviour change: a message sent just before blocking synchronous code
+   leaves only when that code ends (`--asgi-no-write-batching` restores the
+   old behaviour).
+9. **WebSocket open lines and log variables;** `uwsgi.set_logvar()` made to
+   act on the running task's request instead of adding a new API. The
+   context variable costs about 0.3–0.8 µs a request, so it is always on.
+10. **A request starts when its first bytes are read,** not at `accept()`
+    as in stock uWSGI: on keep-alive connections, timing from accept would
+    count the idle time before each request.
+11. **The start time is exposed as `scope['extensions']['uasgi']['start_time']`.**
+    In ASGI, an extension's value is a dict (as for `tls`), dotted names
+    such as `websocket.http.response` name features rather than fields, and
+    the `asgi.` prefix belongs to the spec. So the engine's data lives under
+    its own key, `uasgi`, with room for more fields. It was first called
+    `uwsgi` and renamed.
+12. **`pathsend` and `static-map` share one file path.** Starlette uses
+    `pathsend` by itself. `static-map` used to write with core functions
+    that cannot wait for the socket: big files were cut short, connections
+    were dropped after each file, and offload threads were given sockets
+    the engine then closed. Installing the engine's own protocol writers
+    fixed all of it without changing the core. `zerocopysend` was left out:
+    nothing found uses it.
+13. **The serving phase got a main task** when a benchmark of Starlette's
+    `StaticFiles` showed the anyio thread pool churning (see
+    [One loop per worker](#one-loop-per-worker)).
+
+## Measurements
+
+From the development machine (4-CPU Xeon 8370C), December 2026, backend
+pinned to one CPU, mean of two 10-second rounds, requests or messages per
+second. `t/asgi/bench/bench.sh` reproduces them; absolute numbers move
+between runs and machines, ratios are what matters.
+
+| Case (direct, no nginx) | uvicorn | Granian | engine |
+|---|---|---|---|
+| bare ASGI GET | 29,327 | 37,194 | 69,558 |
+| bare POST 2 KB, echoed | 22,745 | 18,709 | 54,078 |
+| bare stream, 20 chunks | 5,450 | 7,030 | 42,074 |
+| WebSocket echo, 32 B, batches of 50 | 66,715 | 28,640 | 973,875 |
+| WebSocket ping-pong, 32 B | 45,391 | 32,738 | 111,335 |
+| FastAPI GET JSON | 8,188 | 7,949 | 8,821 |
+| FastAPI `StaticFiles`, 8 KB file | 2,069 | 3,424 | 3,467 (50,409 with `static-map`) |
+| FastAPI `StaticFiles`, 3.3 MB file | 172 | 544 | 1,334 (client-bound) |
+
+- **The bare app** shows the server's own cost: the engine is about 2× to
+  2.4× uvicorn on plain requests, more on bursts of writes.
+- **Under FastAPI** the framework dominates: the engine is a few percent to
+  10% ahead on request/response, more on WebSockets and files. Profiles put
+  the engine's own code at 2–3% of a FastAPI worker.
+- **With request logging on** (`ACCESS_LOG=1`), uvicorn loses about half its
+  throughput (43 µs a line), the engine about a fifth (4 µs a line).
+- **Behind nginx** the ratios hold for plain requests; large WebSocket
+  messages and big files are limited by nginx.
+
+The aggregator itself on the engine behaved identically to uvicorn in a
+27-check comparison (`/home/web/tc-dp2/compare_servers.py`); its throughput
+has not been measured.
+
+## Open questions and known gaps
+
+- **Blocking code in the application** stalls every connection of the
+  worker, as under any async server; with batching it also holds back what
+  was sent just before it. Whether the aggregator's streaming and realtime
+  paths do synchronous work between sends has not been checked.
+- **Disk reads block:** a file part not in the page cache is read while the
+  worker waits. Fine for a frontend bundle that stays cached.
+- **No per-request timeouts** beyond the head (`--socket-timeout`) and the
+  write timeout: request bodies have none, and the engine does not arm
+  uWSGI's harakiri.
+- **Header fidelity** is limited by uWSGI's CGI-style variables (see
+  [Requests](#requests)).
+- **The listen queue:** the engine never re-runs `listen()`, so uWSGI's
+  `listen` (default 100) is the real accept queue. uvicorn under the current
+  worker override raises it to 2048 itself. Set `listen` when switching.
+- **Not built:** HTTP/2, TLS on uWSGI's sockets, permessage-deflate,
+  `http.response.trailers`, `http.response.zerocopysend`, offload threads,
+  uWSGI's internal routing on the engine's requests.
+- **Not run:** an Autobahn WebSocket conformance suite.
+- **Switching the aggregator** needs more than the binary: `--http-socket`
+  instead of `--socket`, logging configured from `log.yaml` (uvicorn did it),
+  WebSocket limits set to uvicorn's (16 MB messages, 20 s pings), and
+  `listen`. `/home/web/tc-dp2/aggregator/uwsgi_asgi.ini` has all of them.
+
+## Where things are
+
+| Path | |
+|---|---|
+| `plugins/asgi/asgi.c` | options, the loop, the poller, accepting, the sweep, stopping, the current-request hook |
+| `plugins/asgi/conn.c` | connection I/O: reading, writing, batching, files, the protocol hooks |
+| `plugins/asgi/http.c` | the HTTP scope, `receive()`, `send()`, `pathsend`, static responses, errors |
+| `plugins/asgi/ws.c` | the WebSocket scope and messages, pings, closing, the WebSocket log lines |
+| `plugins/asgi/proxy.c` | trusted proxies, `X-Forwarded-For` and `X-Forwarded-Proto` |
+| `plugins/asgi/lifespan.c` | lifespan, the serving main task, closing the loop |
+| `plugins/asgi/types.c` | the C callables given to the loop and the application |
+| `t/asgi/test_asgi.py`, `t/asgi/apps.py` | the tests, against real uWSGI processes, and their application |
+| `t/asgi/bench/` | the benchmark suite (its own README) |
