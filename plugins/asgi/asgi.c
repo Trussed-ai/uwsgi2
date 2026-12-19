@@ -573,6 +573,9 @@ static void asgi_loop() {
 				asgi_listeners[asgi_listeners_cnt].cb = cb;
 				asgi_listeners_cnt++;
 			}
+			else {
+				uwsgi_log("[asgi] more than %d sockets: socket %s is not served, skipping it\n", ASGI_MAX_LISTENERS, uwsgi_sock->name);
+			}
 		}
 		uwsgi_sock = uwsgi_sock->next;
 	}
