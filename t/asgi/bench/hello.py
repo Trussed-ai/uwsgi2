@@ -52,8 +52,6 @@ async def app(scope, receive, send):
             'headers': [
                 (b'content-type', b'text/plain'),
                 (b'content-length', b'13'),
-                # ab speaks HTTP/1.0 and only reuses a connection when the response says so
-                (b'connection', b'keep-alive'),
             ],
         }
     )
