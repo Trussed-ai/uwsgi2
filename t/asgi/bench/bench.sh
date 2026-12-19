@@ -36,6 +36,9 @@
 #               in the repository, made by setup_venv.sh)
 #   PIN         1 (default): backend on CPU 0, nginx on CPUs 1-2, the client on CPU 3
 #               (CPUs 2-3 when direct); 0: no pinning
+#   ACCESS_LOG  1: the servers log every request, the way each does by default (uvicorn's
+#               access logger, the engine's C request logger, Granian's --access-log),
+#               to a file; 0 (default): no request logging anywhere
 #   UWSGI_ARGS  extra options for the engine
 #   GRANIAN_ARGS  extra options for Granian
 #   OUT         a file to keep the raw results in (tab-separated)
@@ -64,6 +67,7 @@ SERVERS=${SERVERS:-uvicorn granian engine}
 DURATION=${1:-10}
 ROUNDS=${2:-2}
 PIN=${PIN:-1}
+ACCESS_LOG=${ACCESS_LOG:-0}
 [ "$(nproc)" -lt 4 ] && PIN=0
 
 for tool in "$WRK" "$PYTHON" "$ROOT/uwsgi"; do
@@ -190,12 +194,15 @@ start_backend() {
 	if [ "$1" = granian ]; then
 		local listen=(--host 127.0.0.1 --port 7591)
 		[ "$2" = nginx-unix ] && listen=(--uds "$address")
+		local logging=(--log-level warning)
+		[ "$ACCESS_LOG" = 1 ] && logging=(--log-level info --access-log)
 		cmd=("$VENV/bin/granian" --interface asgi --workers 1 --loop uvloop --http 1 --backlog 1024
-			--log-level warning "${listen[@]}" ${GRANIAN_ARGS:-} "$(module "$3")")
+			"${logging[@]}" "${listen[@]}" ${GRANIAN_ARGS:-} "$(module "$3")")
 	elif [ "$1" != uvicorn ]; then
 		# shellcheck disable=SC2206
 		cmd=("$ROOT/uwsgi" --http-socket "$address" --asgi "$(module "$3")" --chdir "$HERE" --master --workers 1
-			--virtualenv "$VENV" --die-on-term --disable-logging --listen 1024 ${UWSGI_ARGS:-})
+			--virtualenv "$VENV" --die-on-term --listen 1024 ${UWSGI_ARGS:-})
+		[ "$ACCESS_LOG" = 1 ] || cmd+=(--disable-logging)
 		case "$1" in
 		engine) ;;
 		engine-nobatch) cmd+=(--asgi-no-write-batching) ;;
@@ -206,7 +213,7 @@ start_backend() {
 	fi
 	# taskset execs the server: $! is the server itself
 	[ "$PIN" = 1 ] && cmd=(taskset -c 0 "${cmd[@]}")
-	"${cmd[@]}" >"$TMP/backend.log" 2>&1 &
+	ACCESS_LOG=$ACCESS_LOG "${cmd[@]}" >"$TMP/backend.log" 2>&1 &
 	BACKEND_PID=$!
 	for _ in $(seq 100); do
 		if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
@@ -336,6 +343,7 @@ versions=$("$PYTHON" -c 'import sys, importlib.metadata as m; print("python %d.%
 echo "$versions${NGINX_RUNNING:+, nginx $("$NGINX" -v 2>&1 | sed 's/.*\///')}"
 echo "$(nproc) CPUs ($(awk -F': ' '/model name/ { print $2; exit }' /proc/cpuinfo)), ${DURATION}s per case, $ROUNDS round(s), pinned: $([ "$PIN" = 1 ] && echo yes || echo no)"
 echo "client: wrk -t2 -c64 for HTTP, ws_bench.py for WebSockets (one process per client CPU)"
+echo "request logging: $([ "$ACCESS_LOG" = 1 ] && echo "on, to a file" || echo off)"
 for round in $(seq "$ROUNDS"); do
 	echo "round $round"
 	for via in $VIA; do
@@ -343,6 +351,7 @@ for round in $(seq "$ROUNDS"); do
 			for server in $SERVERS; do
 				start_backend "$server" "$via" "$app" || exit 1
 				run_cases "$via" "$app" "$server"
+				[ "$ACCESS_LOG" = 1 ] && echo "  ($server wrote $(wc -l <"$TMP/backend.log") log lines)"
 				stop_backend
 			done
 		done
