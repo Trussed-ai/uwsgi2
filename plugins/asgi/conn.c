@@ -97,32 +97,80 @@ static void asgi_loop_fd(PyObject *method, int fd, PyObject *cb) {
 	Py_DECREF(py_fd);
 }
 
+#ifdef __linux__
+// bring the engine's poller in line with what the connection waits for
+static void asgi_conn_poll_update(struct asgi_conn *c) {
+	uint32_t want = (c->reading ? EPOLLIN : 0) | (c->writing ? EPOLLOUT : 0);
+	if (want == c->polled)
+		return;
+	struct epoll_event ee;
+	memset(&ee, 0, sizeof(struct epoll_event));
+	ee.events = want;
+	ee.data.ptr = c;
+	int op = !c->polled ? EPOLL_CTL_ADD : (want ? EPOLL_CTL_MOD : EPOLL_CTL_DEL);
+	if (epoll_ctl(uasgi.epfd, op, c->fd, &ee)) {
+		uwsgi_error("asgi_conn_poll_update()/epoll_ctl()");
+	}
+	c->polled = want;
+}
+#else
+static void asgi_conn_poll_update(struct asgi_conn *c) {
+}
+#endif
+
 void asgi_conn_start_read(struct asgi_conn *c) {
 	if (c->reading)
 		return;
-	asgi_loop_fd(uasgi.add_reader, c->fd, c->read_cb);
 	c->reading = 1;
+	if (uasgi.epfd > -1) {
+		asgi_conn_poll_update(c);
+		return;
+	}
+	asgi_loop_fd(uasgi.add_reader, c->fd, c->read_cb);
 }
 
 void asgi_conn_stop_read(struct asgi_conn *c) {
 	if (!c->reading)
 		return;
-	asgi_loop_fd(uasgi.remove_reader, c->fd, NULL);
 	c->reading = 0;
+	if (uasgi.epfd > -1) {
+		asgi_conn_poll_update(c);
+		return;
+	}
+	asgi_loop_fd(uasgi.remove_reader, c->fd, NULL);
 }
 
 static void asgi_conn_start_write(struct asgi_conn *c) {
 	if (c->writing)
 		return;
-	asgi_loop_fd(uasgi.add_writer, c->fd, c->write_cb);
 	c->writing = 1;
+	if (uasgi.epfd > -1) {
+		asgi_conn_poll_update(c);
+		return;
+	}
+	asgi_loop_fd(uasgi.add_writer, c->fd, c->write_cb);
 }
 
 static void asgi_conn_stop_write(struct asgi_conn *c) {
 	if (!c->writing)
 		return;
-	asgi_loop_fd(uasgi.remove_writer, c->fd, NULL);
 	c->writing = 0;
+	if (uasgi.epfd > -1) {
+		asgi_conn_poll_update(c);
+		return;
+	}
+	asgi_loop_fd(uasgi.remove_writer, c->fd, NULL);
+}
+
+// the poller reports an error or a hangup on a connection that is not being read
+void asgi_conn_hangup(struct asgi_conn *c) {
+	if (c->state == ASGI_HEAD) {
+		asgi_conn_drop(c);
+	}
+	else if (c->state == ASGI_ACTIVE) {
+		c->disconnected = 1;
+		asgi_request_finish(c, 1);
+	}
 }
 
 // give value to whoever awaits the future in *slot (the future may have been cancelled)
@@ -178,6 +226,7 @@ void asgi_conn_setup(struct asgi_conn *c, struct wsgi_request *wsgi_req) {
 	c->gen++;
 	c->reading = 0;
 	c->writing = 0;
+	c->polled = 0;
 	c->in_process = 0;
 	c->is_http = wsgi_req->socket->proto == uwsgi_proto_http_parser;
 	asgi_conn_reset_request(c);
@@ -198,9 +247,16 @@ static void asgi_request_begin(struct asgi_conn *c) {
 
 // close the connection and give its core back
 static void asgi_conn_release(struct asgi_conn *c) {
-	// the event loop must forget the descriptor before it is closed
-	asgi_conn_stop_read(c);
-	asgi_conn_stop_write(c);
+	// the poller must forget the descriptor before it is closed
+	if (uasgi.epfd > -1) {
+		c->reading = 0;
+		c->writing = 0;
+		asgi_conn_poll_update(c);
+	}
+	else {
+		asgi_conn_stop_read(c);
+		asgi_conn_stop_write(c);
+	}
 	close(c->fd);
 	c->fd = -1;
 	c->state = ASGI_FREE;

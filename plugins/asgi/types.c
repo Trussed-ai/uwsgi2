@@ -34,6 +34,9 @@ static PyObject *asgi_callable_call(PyObject *self, PyObject *const *args, size_
 			return NULL;
 		}
 		return asgi_http_send(ac->conn, ac->gen, args[0]);
+	case ASGI_CB_POLL:
+		asgi_poll();
+		break;
 	case ASGI_CB_READ:
 		asgi_conn_on_readable(ac->conn);
 		break;

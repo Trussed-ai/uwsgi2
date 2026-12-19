@@ -33,6 +33,7 @@ static struct uwsgi_option asgi_options[] = {
 	{"asgi-loop", required_argument, 0, "event loop of the asgi engine: auto (default, uvloop when it can be imported), uvloop or asyncio", uwsgi_opt_set_str, &uasgi.loop_name, 0},
 	{"asgi-keepalive", required_argument, 0, "seconds an idle HTTP keep-alive connection is kept open (default 5)", uwsgi_opt_set_int, &uasgi.keepalive_timeout, 0},
 	{"asgi-no-lifespan", no_argument, 0, "do not run the ASGI lifespan protocol", uwsgi_opt_true, &uasgi.no_lifespan, 0},
+	{"asgi-loop-poll", no_argument, 0, "let the event loop watch every connection (add_reader/add_writer) instead of the engine's own epoll set", uwsgi_opt_true, &uasgi.loop_poll, 0},
 	{"asgi-no-eager", no_argument, 0, "start each request task through the event loop instead of running it at once", uwsgi_opt_true, &uasgi.no_eager, 0},
 	{0, 0, 0, 0, 0, 0, 0},
 };
@@ -75,6 +76,18 @@ static void asgi_loop_call(PyObject *method, PyObject *a, PyObject *b) {
 static void asgi_listen(int enable) {
 	int i;
 	for (i = 0; i < asgi_listeners_cnt; i++) {
+#ifdef __linux__
+		if (uasgi.epfd > -1) {
+			struct epoll_event ee;
+			memset(&ee, 0, sizeof(struct epoll_event));
+			ee.events = EPOLLIN;
+			ee.data.ptr = &asgi_listeners[i];
+			if (epoll_ctl(uasgi.epfd, enable ? EPOLL_CTL_ADD : EPOLL_CTL_DEL, asgi_listeners[i].uwsgi_sock->fd, &ee)) {
+				uwsgi_error("asgi_listen()/epoll_ctl()");
+			}
+			continue;
+		}
+#endif
 		PyObject *fd = PyLong_FromLong(asgi_listeners[i].uwsgi_sock->fd);
 		if (!fd) {
 			PyErr_Clear();
@@ -122,6 +135,52 @@ void asgi_accept(struct uwsgi_socket *uwsgi_sock) {
 		asgi_conn_setup(&uasgi.conns[wsgi_req->async_id], wsgi_req);
 	}
 }
+
+#ifdef __linux__
+/*
+	The engine's own epoll set is one descriptor for the event loop: when it
+	is readable, the events of all the connections are taken here in one go.
+*/
+void asgi_poll() {
+	struct epoll_event events[256];
+	int i;
+
+	int n = epoll_wait(uasgi.epfd, events, 256, 0);
+	for (i = 0; i < n; i++) {
+		void *ptr = events[i].data.ptr;
+		uint32_t ev = events[i].events;
+
+		if (ptr >= (void *) asgi_listeners && ptr < (void *) (asgi_listeners + ASGI_MAX_LISTENERS)) {
+			if (!uasgi.accept_paused && !uasgi.stopping) {
+				asgi_accept(((struct asgi_listener *) ptr)->uwsgi_sock);
+			}
+			continue;
+		}
+
+		// an earlier event of this round may have closed (or reused) the connection:
+		// its handlers then find nothing to read or to write
+		struct asgi_conn *c = (struct asgi_conn *) ptr;
+		if (c->state == ASGI_FREE)
+			continue;
+		if ((ev & EPOLLOUT) && c->writing) {
+			asgi_conn_on_writable(c);
+		}
+		if (c->state == ASGI_FREE)
+			continue;
+		if (ev & EPOLLIN) {
+			if (c->reading)
+				asgi_conn_on_readable(c);
+		}
+		else if (ev & (EPOLLERR | EPOLLHUP)) {
+			// nothing to read and the connection is broken: do not let it spin the loop
+			asgi_conn_hangup(c);
+		}
+	}
+}
+#else
+void asgi_poll() {
+}
+#endif
 
 static void asgi_sweep_schedule() {
 	PyObject *delay = PyLong_FromLong(1);
@@ -374,6 +433,24 @@ static void asgi_loop() {
 			uwsgi_pyexit;
 	}
 
+#ifdef __linux__
+	if (!uasgi.loop_poll) {
+		uasgi.epfd = epoll_create1(EPOLL_CLOEXEC);
+		if (uasgi.epfd < 0) {
+			uwsgi_error("epoll_create1()");
+			exit(1);
+		}
+		PyObject *poll_cb = asgi_callable_new(ASGI_CB_POLL, NULL);
+		if (!poll_cb)
+			uwsgi_pyexit;
+		PyObject *poll_ret = PyObject_CallMethod(uasgi.loop, "add_reader", "iO", uasgi.epfd, poll_cb);
+		if (!poll_ret)
+			uwsgi_pyexit;
+		Py_DECREF(poll_ret);
+		Py_DECREF(poll_cb);
+	}
+#endif
+
 	// the application starts before the first connection is taken
 	if (asgi_lifespan_startup()) {
 		asgi_print_exception("lifespan startup");
@@ -457,6 +534,7 @@ static void asgi_init_apps() {
 
 static void asgi_on_load() {
 	uasgi.app_id = -1;
+	uasgi.epfd = -1;
 	uwsgi_register_loop((char *) "asgi", asgi_loop);
 }
 

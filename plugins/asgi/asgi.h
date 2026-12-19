@@ -34,6 +34,7 @@ extern struct uwsgi_python up;
 #define ASGI_CB_SWEEP		6
 #define ASGI_CB_STOP		7
 #define ASGI_CB_SIGNAL		8
+#define ASGI_CB_POLL		9
 
 // send() waits for the socket once this much output is queued
 #define ASGI_OUT_HIGH	(64 * 1024)
@@ -64,6 +65,8 @@ struct asgi_conn {
 	uint64_t gen;
 	// seconds: an idle or half-received head is dropped after it (0 = never)
 	time_t deadline;
+	// the events the descriptor is registered for in the engine's own poller
+	uint32_t polled;
 
 	// connection flags
 	unsigned int reading:1;
@@ -135,6 +138,7 @@ struct uwsgi_asgi {
 	int keepalive_timeout;
 	int no_lifespan;
 	int no_eager;
+	int loop_poll;
 
 	int app_id;
 	PyObject *callable;
@@ -146,6 +150,8 @@ struct uwsgi_asgi {
 	int accept_paused;
 	int stopping;
 	int exit_code;
+	// the engine's own poller (-1 when the event loop watches the descriptors)
+	int epfd;
 
 	PyObject *loop;
 	PyObject *add_reader;
@@ -220,6 +226,7 @@ void asgi_conn_start_read(struct asgi_conn *);
 void asgi_conn_stop_read(struct asgi_conn *);
 int asgi_conn_writev(struct asgi_conn *, struct iovec *, int);
 void asgi_conn_drop(struct asgi_conn *);
+void asgi_conn_hangup(struct asgi_conn *);
 void asgi_conn_process(struct asgi_conn *);
 void asgi_request_finish(struct asgi_conn *, int);
 void asgi_future_resolve(PyObject **, PyObject *);
@@ -256,6 +263,7 @@ void asgi_lifespan_shutdown(void);
 void asgi_accept(struct uwsgi_socket *);
 void asgi_accept_resume(void);
 void asgi_sweep(void);
+void asgi_poll(void);
 void asgi_stop(int);
 void asgi_check_stopped(void);
 void asgi_print_exception(const char *);

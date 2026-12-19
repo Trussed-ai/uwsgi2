@@ -12,6 +12,8 @@ VENV=${VENV:-/home/web/tc-dp/aggregator/.venv}
 PYTHON=${PYTHON:-$VENV/bin/python}
 SECONDS_PER_CASE=${1:-8}
 PORT=7392
+LOG=$(mktemp)
+trap 'rm -f "$LOG"' EXIT
 
 wait_port() {
 	for _ in $(seq 50); do
@@ -30,7 +32,7 @@ run_cases() {
 	# $1: server name, $2: application, rest: command
 	local name=$1 app=$2
 	shift 2
-	"$@" >/tmp/asgi-bench-server.log 2>&1 &
+	"$@" >"$LOG" 2>&1 &
 	local pid=$!
 	if [ "$app" = hello ]; then
 		wait_port / || { kill $pid; return; }

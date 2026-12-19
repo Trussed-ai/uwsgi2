@@ -133,8 +133,13 @@ class Server:
             cmd += ['--virtualenv', os.environ['ASGI_TEST_VENV']]
         if os.environ.get('ASGI_TEST_LOOP'):
             cmd += ['--asgi-loop', os.environ['ASGI_TEST_LOOP']]
-        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, env={**os.environ, **(env or {})})
-        self.wait_ready()
+        self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, env={**os.environ, **(env or {})}, start_new_session=True)
+        try:
+            self.wait_ready()
+        except BaseException:
+            # do not leave a server that holds the port behind
+            self.kill()
+            raise
 
     def wait_ready(self, timeout=15):
         deadline = time.time() + timeout
@@ -153,14 +158,19 @@ class Server:
         with open(self.log.name, errors='replace') as f:
             return f.read()
 
+    def kill(self):
+        if self.proc.poll() is None:
+            # the master and its workers
+            os.killpg(self.proc.pid, signal.SIGKILL)
+            self.proc.wait()
+
     def stop(self):
         if self.proc.poll() is None:
             self.proc.send_signal(signal.SIGTERM)
             try:
                 self.proc.wait(15)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
+                self.kill()
         output = self.output()
         os.unlink(self.log.name)
         return output
@@ -550,6 +560,22 @@ class AsgiLifecycleTest(unittest.TestCase):
         client.send(b'POST /echo HTTP/1.1\r\nHost: test\r\nContent-Length: 5\r\n\r\nhello' b'GET /stream?n=2&size=2 HTTP/1.1\r\nHost: test\r\n\r\n')
         self.assertEqual(client.read_response()[2], b'hello')
         self.assertEqual(client.read_response()[2], b'aabb')
+
+    def test_with_the_event_loop_as_poller(self):
+        server = Server('--asgi-loop-poll')
+        self.addCleanup(server.stop)
+        client = Client(timeout=30)
+        self.addCleanup(client.close)
+        client.send(b'POST /echo HTTP/1.1\r\nHost: test\r\nContent-Length: 5\r\n\r\nhello' b'GET /stream?n=2&size=2 HTTP/1.1\r\nHost: test\r\n\r\n')
+        self.assertEqual(client.read_response()[2], b'hello')
+        self.assertEqual(client.read_response()[2], b'aabb')
+        # enough to fill the socket: the writer side of the poller is used
+        client.send(b'GET /stream?n=300&size=65536 HTTP/1.1\r\nHost: test\r\n\r\n')
+        time.sleep(0.3)
+        self.assertEqual(len(client.read_response()[2]), 300 * 65536)
+        payload = os.urandom(2 * 1024 * 1024)
+        client.send(b'POST /echo HTTP/1.1\r\nHost: test\r\nContent-Length: %d\r\n\r\n' % len(payload) + payload)
+        self.assertEqual(client.read_response()[2], payload)
 
     def test_startup_failure_is_logged(self):
         with self.assertRaises(RuntimeError) as raised:
