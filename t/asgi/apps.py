@@ -61,9 +61,109 @@ async def lifespan(scope, receive, send):
             return
 
 
+async def websocket(scope, receive, send):
+    path = scope['path']
+    query = {k: v[0] for k, v in parse_qs(scope['query_string'].decode()).items()}
+
+    first = await receive()
+    assert first == {'type': 'websocket.connect'}, first
+
+    if path == '/ws/reject':
+        await send({'type': 'websocket.close', 'code': 1008})
+        after = await receive()
+        EVENTS.append('reject: then %s %s' % (after['type'], after.get('code')))
+        return
+    if path == '/ws/deny':
+        body = b'{"error": "denied"}'
+        headers = [(b'content-type', b'application/json'), (b'content-length', str(len(body)).encode())]
+        await send({'type': 'websocket.http.response.start', 'status': 401, 'headers': headers})
+        await send({'type': 'websocket.http.response.body', 'body': body})
+        return
+    if path == '/ws/noanswer':
+        return
+    if path == '/ws/raise-early':
+        raise RuntimeError('raised before the handshake was answered')
+
+    subprotocol = scope['subprotocols'][-1] if path == '/ws/subprotocol' else None
+    await send({'type': 'websocket.accept', 'subprotocol': subprotocol, 'headers': [(b'x-accepted', b'yes')]})
+
+    if path == '/ws/scope':
+        view = {k: scope[k] for k in ('type', 'scheme', 'path', 'http_version', 'subprotocols', 'root_path')}
+        view['query_string'] = scope['query_string'].decode()
+        view['extensions'] = sorted(scope['extensions'])
+        view['headers'] = [[k.decode('latin-1'), v.decode('latin-1')] for k, v in scope['headers']]
+        view['state'] = dict(scope.get('state') or {})
+        await send({'type': 'websocket.send', 'text': json.dumps(view)})
+        await send({'type': 'websocket.close'})
+        return
+
+    if path == '/ws/close':
+        await send({'type': 'websocket.send', 'text': 'bye soon'})
+        await send({'type': 'websocket.close', 'code': int(query.get('code', 1000)), 'reason': query.get('reason', '')})
+        after = await receive()
+        EVENTS.append('close: then %s %s %s' % (after['type'], after.get('code'), after.get('reason')))
+        try:
+            await send({'type': 'websocket.send', 'text': 'too late'})
+        except Exception as e:
+            EVENTS.append('close: late send raised ' + type(e).__name__)
+        return
+
+    if path == '/ws/raise':
+        raise RuntimeError('raised after the handshake was accepted')
+    if path == '/ws/return':
+        return
+
+    if path == '/ws/push':
+        # the application only sends
+        for i in range(int(query.get('n', 10))):
+            await send({'type': 'websocket.send', 'bytes': bytes([i % 256]) * int(query.get('size', 10))})
+        await send({'type': 'websocket.close'})
+        return
+
+    if path == '/ws/record':
+        seen = []
+        while True:
+            message = await receive()
+            if message['type'] == 'websocket.disconnect':
+                EVENTS.append('recorded %s then %s' % (','.join(seen), message.get('code')))
+                return
+            seen.append(message['text'])
+
+    if path == '/ws/count':
+        # an application that is slow to read
+        await asyncio.sleep(float(query.get('delay', 0)))
+        messages = size = 0
+        while True:
+            message = await receive()
+            if message['type'] == 'websocket.disconnect':
+                return
+            if message.get('text') == 'done':
+                await send({'type': 'websocket.send', 'text': json.dumps({'messages': messages, 'bytes': size})})
+                continue
+            messages += 1
+            size += len(message.get('bytes') or message.get('text') or '')
+
+    # echo
+    while True:
+        message = await receive()
+        if message['type'] == 'websocket.disconnect':
+            EVENTS.append('ws disconnect %s %s' % (message.get('code'), message.get('reason')))
+            try:
+                await send({'type': 'websocket.send', 'text': 'anybody there?'})
+            except OSError:
+                EVENTS.append('ws send after disconnect raised OSError')
+            return
+        if message.get('text') is not None:
+            await send({'type': 'websocket.send', 'text': message['text']})
+        else:
+            await send({'type': 'websocket.send', 'bytes': message['bytes']})
+
+
 async def app(scope, receive, send):
     if scope['type'] == 'lifespan':
         return await lifespan(scope, receive, send)
+    if scope['type'] == 'websocket':
+        return await websocket(scope, receive, send)
 
     path = scope['path']
     query = {k: v[0] for k, v in parse_qs(scope['query_string'].decode()).items()}
@@ -135,6 +235,10 @@ async def app(scope, receive, send):
     elif path == '/sleep':
         await asyncio.sleep(float(query.get('delay', 0.2)))
         await respond(send, b'slept')
+
+    elif path == '/events/clear':
+        EVENTS.clear()
+        await respond(send, b'cleared')
 
     elif path == '/events':
         await respond(send, json.dumps(EVENTS).encode())

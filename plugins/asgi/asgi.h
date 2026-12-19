@@ -35,11 +35,23 @@ extern struct uwsgi_python up;
 #define ASGI_CB_STOP		7
 #define ASGI_CB_SIGNAL		8
 #define ASGI_CB_POLL		9
+#define ASGI_CB_WS_RECEIVE	10
+#define ASGI_CB_WS_SEND		11
 
 // send() waits for the socket once this much output is queued
 #define ASGI_OUT_HIGH	(64 * 1024)
 // the socket is not read while this much request body waits for receive()
 #define ASGI_IN_HIGH	(1024 * 1024)
+
+// websocket states
+// the handshake is not answered yet
+#define ASGI_WS_CONNECTING	1
+#define ASGI_WS_OPEN		2
+// a close frame has been sent and the peer's one is awaited
+#define ASGI_WS_CLOSING		3
+
+// seconds a peer has to complete a closing handshake
+#define ASGI_WS_CLOSE_TIMEOUT	10
 
 // request body framing
 #define ASGI_CHUNK_SIZE		0
@@ -55,6 +67,8 @@ struct asgi_buf {
 	size_t len;
 	size_t cap;
 };
+
+struct asgi_msg;
 
 struct asgi_conn {
 	int id;
@@ -95,6 +109,15 @@ struct asgi_conn {
 	unsigned int has_date:1;
 	unsigned int no_body:1;
 	unsigned int disconnected:1;
+	// what the request head says about a websocket handshake
+	unsigned int req_upgrade:1;
+	unsigned int req_conn_upgrade:1;
+	unsigned int req_ws_v13:1;
+	// the request is a websocket
+	unsigned int ws:1;
+	unsigned int ws_connect_delivered:1;
+	// the application has (or does not need) its websocket.disconnect
+	unsigned int ws_disconnect_queued:1;
 
 	// request body still to come (Content-Length framing)
 	uint64_t body_remaining;
@@ -102,6 +125,23 @@ struct asgi_conn {
 	uint8_t chunk_state;
 	uint8_t chunk_digits;
 	uint64_t chunk_remaining;
+
+	// websocket
+	uint8_t ws_state;
+	// how the connection ended, for the application
+	uint16_t ws_code;
+	PyObject *ws_reason;
+	struct uwsgi_websocket_decoder *ws_decoder;
+	// messages not yet taken by receive(), and the size of their payloads
+	struct asgi_msg *ws_head;
+	struct asgi_msg *ws_tail;
+	size_t ws_queued;
+	// the application's receive(): it inherits the queue when the connection ends
+	PyObject *ws_receive;
+	time_t ws_last_ping;
+	time_t ws_last_pong;
+	// CLOSING: when to stop waiting for the peer
+	time_t ws_deadline;
 
 	// decoded request body not yet taken by receive()
 	struct asgi_buf in;
@@ -207,6 +247,19 @@ struct uwsgi_asgi {
 	PyObject *s_exception;
 	PyObject *s_set_result;
 	PyObject *s_add_done_callback;
+	PyObject *s_websocket;
+	PyObject *s_ws;
+	PyObject *s_wss;
+	PyObject *s_websocket_connect;
+	PyObject *s_websocket_receive;
+	PyObject *s_websocket_disconnect;
+	PyObject *s_text;
+	PyObject *s_bytes;
+	PyObject *s_code;
+	PyObject *s_reason;
+	PyObject *s_subprotocol;
+	PyObject *s_subprotocols;
+	PyObject *s_extensions;
 
 	time_t date_at;
 	char date[32];
@@ -255,6 +308,23 @@ PyObject *asgi_http_receive(struct asgi_conn *, uint64_t);
 PyObject *asgi_http_send(struct asgi_conn *, uint64_t, PyObject *);
 void asgi_http_task_finished(struct asgi_conn *, uint64_t, PyObject *);
 PyObject *asgi_http_disconnect_message(void);
+PyObject *asgi_http_send_start(struct asgi_conn *, PyObject *);
+PyObject *asgi_http_send_body(struct asgi_conn *, PyObject *);
+int asgi_http_add_headers(struct asgi_conn *, PyObject *);
+void asgi_http_error_response(struct asgi_conn *, int, char *, char *, char *);
+int asgi_bytes_view(PyObject *, char **, size_t *, Py_buffer *, int *);
+
+// ws.c
+int asgi_ws_scope(struct asgi_conn *, PyObject *);
+void asgi_ws_begin(struct asgi_conn *, PyObject *);
+void asgi_ws_input(struct asgi_conn *, const char *, size_t);
+PyObject *asgi_ws_receive(struct asgi_callable *);
+PyObject *asgi_ws_send(struct asgi_conn *, uint64_t, PyObject *);
+void asgi_ws_finish(struct asgi_conn *);
+void asgi_ws_task_finished(struct asgi_conn *, int);
+void asgi_ws_going_away(struct asgi_conn *);
+void asgi_ws_tick(struct asgi_conn *, time_t);
+void asgi_ws_free_messages(struct asgi_msg *);
 
 // lifespan.c
 int asgi_lifespan_startup(void);

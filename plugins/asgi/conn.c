@@ -210,6 +210,16 @@ static void asgi_conn_reset_request(struct asgi_conn *c) {
 	c->has_date = 0;
 	c->no_body = 0;
 	c->disconnected = 0;
+	c->req_upgrade = 0;
+	c->req_conn_upgrade = 0;
+	c->req_ws_v13 = 0;
+	c->ws = 0;
+	c->ws_connect_delivered = 0;
+	c->ws_disconnect_queued = 0;
+	c->ws_state = 0;
+	c->ws_code = 0;
+	c->ws_queued = 0;
+	c->ws_deadline = 0;
 	c->body_remaining = 0;
 	c->chunk_state = ASGI_CHUNK_SIZE;
 	c->chunk_digits = 0;
@@ -308,6 +318,11 @@ void asgi_request_finish(struct asgi_conn *c, int abort) {
 
 	if (c->state != ASGI_ACTIVE)
 		return;
+
+	// a websocket application learns here how its connection ended
+	if (c->ws) {
+		asgi_ws_finish(c);
+	}
 
 	int keep = !abort && c->keepalive && c->body_complete && !c->disconnected && !wsgi_req->write_errors && asgi_buf_len(&c->out) == 0;
 
@@ -432,7 +447,10 @@ static void asgi_conn_head_readable(struct asgi_conn *c) {
 static void asgi_conn_active_readable(struct asgi_conn *c) {
 	size_t want = sizeof(asgi_scratch);
 
-	if (c->body_complete) {
+	if (c->ws && c->ws_state != ASGI_WS_CONNECTING) {
+		// frames: take whatever is there
+	}
+	else if (c->body_complete) {
 		// only the next request (pipelining) or the end of the connection can come
 		size_t held = asgi_buf_len(&c->carry);
 		if (held >= uwsgi.buffer_size) {
@@ -447,7 +465,12 @@ static void asgi_conn_active_readable(struct asgi_conn *c) {
 
 	ssize_t len = read(c->fd, asgi_scratch, want);
 	if (len > 0) {
-		asgi_http_input(c, asgi_scratch, len);
+		if (c->ws) {
+			asgi_ws_input(c, asgi_scratch, len);
+		}
+		else {
+			asgi_http_input(c, asgi_scratch, len);
+		}
 		return;
 	}
 	if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {

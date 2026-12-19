@@ -1652,6 +1652,10 @@ struct wsgi_request {
 	} client_addr;
 
 	uint8_t websocket_is_fin;
+
+	// the blocking websocket API: decoder state and its position in websocket_buf
+	struct uwsgi_websocket_decoder *websocket_decoder;
+	size_t websocket_in_pos;
 };
 
 
@@ -2760,8 +2764,6 @@ struct uwsgi_server {
 #endif
 
 	struct uwsgi_buffer *websockets_ping;
-	struct uwsgi_buffer *websockets_pong;
-	struct uwsgi_buffer *websockets_close;
 	int websockets_ping_freq;
 	int websockets_pong_tolerance;
 	uint64_t websockets_max_size;
@@ -2862,7 +2864,6 @@ struct uwsgi_server {
 	// uWSGI 2.0.19
 	int emperor_graceful_shutdown;
 	int is_chrooted;
-	struct uwsgi_buffer *websockets_continuation_buffer;
 
 	uint64_t max_worker_lifetime_delta;
 
@@ -4530,6 +4531,65 @@ void uwsgi_subscribe_all(uint8_t, int);
 #define uwsgi_unsubscribe_all() uwsgi_subscribe_all(1, 1)
 
 void uwsgi_websockets_init(void);
+
+// the events of the websocket decoder (data and control opcodes keep their value)
+#define UWSGI_WEBSOCKET_NONE	0
+#define UWSGI_WEBSOCKET_TEXT	1
+#define UWSGI_WEBSOCKET_BINARY	2
+#define UWSGI_WEBSOCKET_CLOSE	8
+#define UWSGI_WEBSOCKET_PING	9
+#define UWSGI_WEBSOCKET_PONG	10
+#define UWSGI_WEBSOCKET_ERROR	255
+
+// decoder flags
+// frames must be masked (what a server requires from a client)
+#define UWSGI_WEBSOCKET_REQUIRE_MASK	1
+// text messages must be valid UTF-8 (leave it out when the caller decodes them anyway)
+#define UWSGI_WEBSOCKET_VALIDATE_TEXT	2
+
+struct uwsgi_websocket_event {
+	int type;
+	// the payload of a message, a ping or a pong; the reason of a close
+	char *buf;
+	size_t len;
+	// CLOSE: the status sent by the peer (1005 when none). ERROR: the status to close with
+	uint16_t code;
+};
+
+struct uwsgi_websocket_decoder {
+	// the size limit of a message (0 for none), and UWSGI_WEBSOCKET_* flags
+	uint64_t max_size;
+	int flags;
+	// the frame header being received
+	uint8_t head[14];
+	uint8_t head_len;
+	uint8_t head_need;
+	// the current frame
+	uint8_t in_payload;
+	uint8_t fin;
+	uint8_t opcode;
+	uint8_t masked;
+	uint8_t mask[4];
+	uint64_t frame_size;
+	uint64_t frame_pos;
+	// the data message being put together (message_opcode is 0 when there is none)
+	uint8_t message_opcode;
+	uint8_t message_done;
+	struct uwsgi_buffer *message;
+	// the payload of a control frame
+	char control[125];
+	// the close status of the protocol error that ended the decoding
+	uint16_t failed;
+};
+
+void uwsgi_websocket_decoder_init(struct uwsgi_websocket_decoder *, uint64_t, int);
+void uwsgi_websocket_decoder_free(struct uwsgi_websocket_decoder *);
+size_t uwsgi_websocket_decode(struct uwsgi_websocket_decoder *, char *, size_t, struct uwsgi_websocket_event *);
+size_t uwsgi_websocket_frame_head(char *, uint8_t, uint64_t);
+size_t uwsgi_websocket_close_frame(char *, uint16_t, char *, size_t);
+int uwsgi_websocket_accept_key(char *, size_t, char *);
+int uwsgi_websocket_utf8_valid(char *, size_t);
+int uwsgi_websocket_close_code_valid(uint16_t);
 int uwsgi_websocket_send(struct wsgi_request *, char *, size_t);
 int uwsgi_websocket_send_binary(struct wsgi_request *, char *, size_t);
 struct uwsgi_buffer *uwsgi_websocket_recv(struct wsgi_request *);

@@ -34,6 +34,14 @@ static PyObject *asgi_callable_call(PyObject *self, PyObject *const *args, size_
 			return NULL;
 		}
 		return asgi_http_send(ac->conn, ac->gen, args[0]);
+	case ASGI_CB_WS_RECEIVE:
+		return asgi_ws_receive(ac);
+	case ASGI_CB_WS_SEND:
+		if (nargs != 1 || kwnames) {
+			PyErr_SetString(PyExc_TypeError, "send() takes exactly one argument");
+			return NULL;
+		}
+		return asgi_ws_send(ac->conn, ac->gen, args[0]);
 	case ASGI_CB_POLL:
 		asgi_poll();
 		break;
@@ -72,6 +80,11 @@ static PyObject *asgi_callable_call(PyObject *self, PyObject *const *args, size_
 }
 
 static void asgi_callable_dealloc(PyObject *self) {
+	struct asgi_callable *ac = (struct asgi_callable *) self;
+	// messages of an ended websocket connection that the application never took
+	if (ac->kind == ASGI_CB_WS_RECEIVE && ac->ptr) {
+		asgi_ws_free_messages((struct asgi_msg *) ac->ptr);
+	}
 	Py_TYPE(self)->tp_free(self);
 }
 

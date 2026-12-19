@@ -198,6 +198,9 @@ void asgi_sweep() {
 		if (c->state == ASGI_HEAD && c->deadline && now > c->deadline) {
 			asgi_conn_drop(c);
 		}
+		else if (c->state == ASGI_ACTIVE && c->ws) {
+			asgi_ws_tick(c, now);
+		}
 	}
 	asgi_sweep_schedule();
 }
@@ -238,7 +241,14 @@ void asgi_stop(int exit_code) {
 	}
 
 	for (i = 0; i < uasgi.nconns; i++) {
-		asgi_conn_drop(&uasgi.conns[i]);
+		struct asgi_conn *c = &uasgi.conns[i];
+		if (c->state == ASGI_ACTIVE && c->ws) {
+			// a websocket would keep the worker forever: tell the client to come back
+			asgi_ws_going_away(c);
+		}
+		else {
+			asgi_conn_drop(c);
+		}
 	}
 
 	asgi_check_stopped();
@@ -420,6 +430,19 @@ static void asgi_loop() {
 	uasgi.s_exception = asgi_intern("exception");
 	uasgi.s_set_result = asgi_intern("set_result");
 	uasgi.s_add_done_callback = asgi_intern("add_done_callback");
+	uasgi.s_websocket = asgi_intern("websocket");
+	uasgi.s_ws = asgi_intern("ws");
+	uasgi.s_wss = asgi_intern("wss");
+	uasgi.s_websocket_connect = asgi_intern("websocket.connect");
+	uasgi.s_websocket_receive = asgi_intern("websocket.receive");
+	uasgi.s_websocket_disconnect = asgi_intern("websocket.disconnect");
+	uasgi.s_text = asgi_intern("text");
+	uasgi.s_bytes = asgi_intern("bytes");
+	uasgi.s_code = asgi_intern("code");
+	uasgi.s_reason = asgi_intern("reason");
+	uasgi.s_subprotocol = asgi_intern("subprotocol");
+	uasgi.s_subprotocols = asgi_intern("subprotocols");
+	uasgi.s_extensions = asgi_intern("extensions");
 
 	uasgi.nconns = uwsgi.async;
 	uasgi.conns = uwsgi_calloc(sizeof(struct asgi_conn) * uasgi.nconns);

@@ -1178,6 +1178,10 @@ void uwsgi_close_request(struct wsgi_request *wsgi_req) {
 	if (wsgi_req->websocket_send_buf) {
 		uwsgi_buffer_destroy(wsgi_req->websocket_send_buf);
 	}
+	if (wsgi_req->websocket_decoder) {
+		uwsgi_websocket_decoder_free(wsgi_req->websocket_decoder);
+		free(wsgi_req->websocket_decoder);
+	}
 
 
 	// reset request

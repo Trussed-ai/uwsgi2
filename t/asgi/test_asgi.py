@@ -4,14 +4,18 @@ Tests of the asgi loop engine against a real uwsgi process.
     python t/asgi/test_asgi.py            (from the repository root, after a build)
 
 UWSGI_BIN selects the binary (default: ./uwsgi), ASGI_TEST_VENV a virtualenv
-for the workers, ASGI_TEST_LOOP the event loop (auto, uvloop, asyncio).
+for the workers, ASGI_TEST_LOOP the event loop (auto, uvloop, asyncio) and
+ASGI_TEST_ARGS more options for every server (e.g. --asgi-loop-poll).
 The clients are raw sockets on purpose: the tests are about what is on the wire.
 """
 
+import base64
+import hashlib
 import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -30,6 +34,8 @@ class Client:
 
     def __init__(self, timeout=10):
         self.sock = socket.create_connection(('127.0.0.1', PORT), timeout=timeout)
+        # small writes in a row must not wait for the server's delayed ACK
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.buf = b''
 
     def close(self):
@@ -115,13 +121,87 @@ def get(path, headers=''):
         client.close()
 
 
+class WebSocket(Client):
+    """A WebSocket client that sends exactly the frames it is told to."""
+
+    def __init__(self, path, headers='', version='13', timeout=10, extra=b''):
+        super().__init__(timeout=timeout)
+        self.key = base64.b64encode(os.urandom(16)).decode()
+        request = (
+            'GET %s HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n'
+            'Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: %s\r\n%s\r\n' % (path, self.key, version, headers)
+        )
+        self.send(request.encode() + extra)
+        _, self.status, self.headers = self.read_head()
+
+    @staticmethod
+    def build(opcode, payload=b'', fin=True, mask=True, rsv=0):
+        if isinstance(payload, str):
+            payload = payload.encode()
+        head = bytes([(0x80 if fin else 0) | rsv | opcode])
+        size = len(payload)
+        bit = 0x80 if mask else 0
+        if size < 126:
+            head += bytes([bit | size])
+        elif size <= 0xFFFF:
+            head += bytes([bit | 126]) + struct.pack('!H', size)
+        else:
+            head += bytes([bit | 127]) + struct.pack('!Q', size)
+        if not mask:
+            return head + payload
+        key = os.urandom(4)
+        masked = bytes(a ^ b for a, b in zip(payload, key * (size // 4 + 1))) if size < 4096 else xor(payload, key)
+        return head + key + masked
+
+    def frame(self, opcode, payload=b'', **kwargs):
+        self.send(self.build(opcode, payload, **kwargs))
+
+    def text(self, payload):
+        self.frame(1, payload)
+
+    def binary(self, payload):
+        self.frame(2, payload)
+
+    def close_frame(self, code=1000, reason=''):
+        self.frame(8, struct.pack('!H', code) + reason.encode())
+
+    def recv_frame(self):
+        first, second = self._exactly(2)
+        self.last_fin = bool(first & 0x80)
+        assert not second & 0x80, 'a server must not mask its frames'
+        size = second & 0x7F
+        if size == 126:
+            (size,) = struct.unpack('!H', self._exactly(2))
+        elif size == 127:
+            (size,) = struct.unpack('!Q', self._exactly(8))
+        return first & 0x0F, self._exactly(size)
+
+    def recv_close(self):
+        opcode, payload = self.recv_frame()
+        assert opcode == 8, 'expected a close frame, got opcode %d: %r' % (opcode, payload[:60])
+        if not payload:
+            return None, ''
+        return struct.unpack('!H', payload[:2])[0], payload[2:].decode()
+
+
+def xor(payload, key):
+    """Mask a big payload without a Python loop over its bytes."""
+    size = len(payload)
+    mask = int.from_bytes(key * (size // 4) + key[: size % 4], 'big')
+    return (int.from_bytes(payload, 'big') ^ mask).to_bytes(size, 'big')
+
+
+def accept_key(key):
+    return base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+
+
 class Server:
-    def __init__(self, *args, env=None):
+    def __init__(self, *args, env=None, app=('--asgi', 'apps:app')):
         self.log = tempfile.NamedTemporaryFile(prefix='uwsgi-asgi-test-', suffix='.log', delete=False)
         cmd = [
             UWSGI_BIN,
             '--http-socket', '127.0.0.1:%d' % PORT,
-            '--asgi', 'apps:app',
+            *app,
             '--chdir', HERE,
             '--master',
             '--workers', '1',
@@ -133,6 +213,8 @@ class Server:
             cmd += ['--virtualenv', os.environ['ASGI_TEST_VENV']]
         if os.environ.get('ASGI_TEST_LOOP'):
             cmd += ['--asgi-loop', os.environ['ASGI_TEST_LOOP']]
+        # more options for every server, e.g. ASGI_TEST_ARGS=--asgi-loop-poll
+        cmd += os.environ.get('ASGI_TEST_ARGS', '').split()
         self.proc = subprocess.Popen(cmd, stdout=self.log, stderr=subprocess.STDOUT, env={**os.environ, **(env or {})}, start_new_session=True)
         try:
             self.wait_ready()
@@ -514,7 +596,290 @@ class AsgiTest(unittest.TestCase):
         self.assertEqual(client.read_response()[2], b'Hello, world!')
 
 
-class AsgiLifecycleTest(unittest.TestCase):
+class WebSocketTestCase(unittest.TestCase):
+    server = None
+
+    def ws(self, path='/ws/echo', **kwargs):
+        ws = WebSocket(path, **kwargs)
+        self.addCleanup(ws.close)
+        return ws
+
+    def events(self):
+        return json.loads(get('/events')[2])
+
+    def wait_event(self, event, timeout=3):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if event in self.events():
+                return
+            time.sleep(0.05)
+        self.fail('%r not in %r' % (event, self.events()))
+
+
+class AsgiWebSocketTest(WebSocketTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = Server()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+
+    def tearDown(self):
+        # HTTP and new WebSocket connections are still served
+        self.assertEqual(get('/')[2], b'Hello, world!')
+
+    def test_handshake(self):
+        ws = self.ws()
+        self.assertEqual(ws.status, 101)
+        self.assertEqual(ws.headers['upgrade'][0].lower(), 'websocket')
+        self.assertEqual(ws.headers['connection'][0].lower(), 'upgrade')
+        self.assertEqual(ws.headers['sec-websocket-accept'], [accept_key(ws.key)])
+        self.assertEqual(ws.headers['x-accepted'], ['yes'])
+        self.assertNotIn('sec-websocket-protocol', ws.headers)
+        self.assertNotIn('sec-websocket-origin', ws.headers)
+
+    def test_one_subprotocol_is_selected(self):
+        ws = self.ws('/ws/subprotocol', headers='Sec-WebSocket-Protocol: chat, realtime\r\n')
+        self.assertEqual(ws.headers['sec-websocket-protocol'], ['realtime'])
+
+    def test_scope(self):
+        ws = self.ws('/ws/scope?a=1', headers='Sec-WebSocket-Protocol: chat, realtime\r\nX-Custom: yes\r\n')
+        opcode, payload = ws.recv_frame()
+        scope = json.loads(payload)
+        self.assertEqual(opcode, 1)
+        self.assertEqual(scope['type'], 'websocket')
+        self.assertEqual(scope['scheme'], 'ws')
+        self.assertEqual(scope['path'], '/ws/scope')
+        self.assertEqual(scope['query_string'], 'a=1')
+        self.assertEqual(scope['http_version'], '1.1')
+        self.assertEqual(scope['subprotocols'], ['chat', 'realtime'])
+        self.assertEqual(scope['extensions'], ['websocket.http.response'])
+        self.assertIn(['x-custom', 'yes'], scope['headers'])
+        self.assertEqual(scope['state'], {'started': 'yes'})
+        self.assertEqual(ws.recv_close(), (1000, ''))
+
+    def test_echo_text_and_binary(self):
+        ws = self.ws()
+        for payload in ('hello', '', 'caf\u00e9 \u65e5\u672c\u8a9e \U0001f600'):
+            ws.text(payload)
+            self.assertEqual(ws.recv_frame(), (1, payload.encode()))
+        for payload in (b'\x00\x01\xff', b''):
+            ws.binary(payload)
+            self.assertEqual(ws.recv_frame(), (2, payload))
+
+    def test_echo_sizes(self):
+        ws = self.ws()
+        for size in (125, 126, 127, 65535, 65536, 300000):
+            payload = os.urandom(size)
+            ws.binary(payload)
+            opcode, echoed = ws.recv_frame()
+            self.assertEqual((opcode, len(echoed)), (2, size))
+            self.assertEqual(echoed, payload)
+
+    def test_fragments_are_put_together_around_a_ping(self):
+        ws = self.ws()
+        ws.frame(1, 'Hel', fin=False)
+        ws.frame(9, b'probe')
+        ws.frame(0, 'lo ', fin=False)
+        ws.frame(0, 'world')
+        # the pong repeats the payload of the ping
+        self.assertEqual(ws.recv_frame(), (10, b'probe'))
+        self.assertEqual(ws.recv_frame(), (1, b'Hello world'))
+
+    def test_frames_in_tiny_pieces(self):
+        ws = self.ws()
+        data = ws.build(1, 'split everywhere') + ws.build(2, os.urandom(200))
+        for i in range(0, 40):
+            ws.send(data[i : i + 1])
+            time.sleep(0.002)
+        ws.send(data[40:])
+        self.assertEqual(ws.recv_frame(), (1, b'split everywhere'))
+        self.assertEqual(ws.recv_frame()[0], 2)
+
+    def test_frames_sent_with_the_handshake(self):
+        ws = self.ws(extra=WebSocket.build(1, 'early'))
+        self.assertEqual(ws.status, 101)
+        self.assertEqual(ws.recv_frame(), (1, b'early'))
+
+    def test_invalid_utf8_is_refused(self):
+        ws = self.ws()
+        ws.frame(1, b'\xff\xfe not text')
+        self.assertEqual(ws.recv_close()[0], 1007)
+        self.assertTrue(ws.closed_by_server())
+
+    def test_protocol_violations_are_refused(self):
+        cases = {
+            'unmasked frame': lambda ws: ws.frame(1, 'hello', mask=False),
+            'reserved bit': lambda ws: ws.frame(1, 'hello', rsv=0x40),
+            'unknown opcode': lambda ws: ws.frame(3, 'hello'),
+            'continuation of nothing': lambda ws: ws.frame(0, 'hello'),
+            'fragmented ping': lambda ws: ws.frame(9, 'hello', fin=False),
+            'oversized ping': lambda ws: ws.frame(9, b'x' * 126),
+            'message inside a message': lambda ws: (ws.frame(1, 'a', fin=False), ws.frame(1, 'b')),
+            'close with one byte': lambda ws: ws.frame(8, b'x'),
+            'close with a reserved status': lambda ws: ws.frame(8, struct.pack('!H', 1005)),
+        }
+        for name, violate in cases.items():
+            with self.subTest(name):
+                ws = self.ws()
+                violate(ws)
+                self.assertEqual(ws.recv_close()[0], 1002)
+                self.assertTrue(ws.closed_by_server())
+
+    def test_client_close(self):
+        ws = self.ws()
+        ws.text('one')
+        self.assertEqual(ws.recv_frame(), (1, b'one'))
+        ws.close_frame(4000, 'done here')
+        # the status comes back, then the server closes the connection
+        self.assertEqual(ws.recv_close(), (4000, ''))
+        self.assertTrue(ws.closed_by_server())
+        self.wait_event('ws disconnect 4000 done here')
+        self.wait_event('ws send after disconnect raised OSError')
+
+    def test_client_close_without_status(self):
+        ws = self.ws()
+        ws.frame(8)
+        self.assertEqual(ws.recv_close(), (None, ''))
+        self.wait_event('ws disconnect 1005 None')
+
+    def test_messages_before_a_close_are_delivered(self):
+        ws = self.ws('/ws/record')
+        ws.send(ws.build(1, 'a') + ws.build(1, 'b') + ws.build(1, 'c') + ws.build(8, struct.pack('!H', 1000)))
+        # the close is answered at once, and the application still reads everything that came before it
+        self.assertEqual(ws.recv_close(), (1000, ''))
+        self.wait_event('recorded a,b,c then 1000')
+
+    def test_connection_lost(self):
+        ws = self.ws()
+        ws.text('still here')
+        ws.recv_frame()
+        ws.close()
+        self.wait_event('ws disconnect 1006 None')
+
+    def test_server_close(self):
+        ws = self.ws('/ws/close?code=4001&reason=bye')
+        self.assertEqual(ws.recv_frame(), (1, b'bye soon'))
+        self.assertEqual(ws.recv_close(), (4001, 'bye'))
+        ws.close_frame(4001)
+        self.assertTrue(ws.closed_by_server())
+        # the application got the end of the connection right after closing it
+        self.wait_event('close: then websocket.disconnect 4001 bye')
+        self.wait_event('close: late send raised RuntimeError')
+
+    def test_handshake_denied_with_an_http_response(self):
+        ws = self.ws('/ws/deny')
+        self.assertEqual(ws.status, 401)
+        self.assertEqual(ws.headers['content-type'], ['application/json'])
+        self.assertEqual(ws._exactly(int(ws.headers['content-length'][0])), b'{"error": "denied"}')
+
+    def test_handshake_refused_by_closing(self):
+        ws = self.ws('/ws/reject')
+        self.assertEqual(ws.status, 403)
+        self.wait_event('reject: then websocket.disconnect 1006')
+
+    def test_handshake_not_answered(self):
+        self.assertEqual(self.ws('/ws/noanswer').status, 500)
+        self.assertEqual(self.ws('/ws/raise-early').status, 500)
+
+    def test_unsupported_version(self):
+        ws = self.ws(version='8')
+        self.assertEqual(ws.status, 426)
+        self.assertEqual(ws.headers['sec-websocket-version'], ['13'])
+
+    def test_application_error_closes_with_1011(self):
+        ws = self.ws('/ws/raise')
+        self.assertEqual(ws.status, 101)
+        self.assertEqual(ws.recv_close()[0], 1011)
+
+    def test_application_return_closes_with_1000(self):
+        ws = self.ws('/ws/return')
+        self.assertEqual(ws.recv_close()[0], 1000)
+
+    def test_push_to_a_slow_reader(self):
+        ws = self.ws('/ws/push?n=300&size=65536', timeout=30)
+        # let the server run into a full socket
+        time.sleep(0.5)
+        for i in range(300):
+            opcode, payload = ws.recv_frame()
+            self.assertEqual((opcode, len(payload), payload[:1]), (2, 65536, bytes([i % 256])))
+        self.assertEqual(ws.recv_close(), (1000, ''))
+
+    def test_slow_application_gets_every_message(self):
+        ws = self.ws('/ws/count?delay=0.5', timeout=30)
+        chunk = os.urandom(65536)
+        frame = ws.build(2, chunk)
+        for _ in range(100):
+            ws.send(frame)
+        ws.text('done')
+        opcode, payload = ws.recv_frame()
+        self.assertEqual(json.loads(payload), {'messages': 100, 'bytes': 100 * 65536})
+
+    def test_many_connections_at_once(self):
+        sockets = [self.ws() for _ in range(50)]
+        for i, ws in enumerate(sockets):
+            ws.text('client %d' % i)
+        for i, ws in enumerate(sockets):
+            self.assertEqual(ws.recv_frame(), (1, b'client %d' % i))
+
+
+class LegacyWebSocketTest(WebSocketTestCase):
+    """The blocking API (uwsgi.websocket_recv() and friends) on top of the same codec."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = Server('--threads', '4', app=('--wsgi-file', 'legacy_ws.py'))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+
+    def test_handshake(self):
+        ws = self.ws('/ws', headers='Sec-WebSocket-Protocol: chat, realtime\r\n')
+        self.assertEqual(ws.status, 101)
+        self.assertEqual(ws.headers['sec-websocket-accept'], [accept_key(ws.key)])
+        # one subprotocol is selected, and the header of the old drafts is gone
+        self.assertEqual(ws.headers['sec-websocket-protocol'], ['chat'])
+        self.assertNotIn('sec-websocket-origin', ws.headers)
+
+    def test_echo(self):
+        ws = self.ws('/ws')
+        for size in (0, 5, 126, 70000):
+            payload = os.urandom(size)
+            ws.binary(payload)
+            self.assertEqual(ws.recv_frame(), (2, payload))
+
+    def test_fragments_of_two_connections_do_not_mix(self):
+        one, two = self.ws('/ws'), self.ws('/ws')
+        one.frame(2, b'one-', fin=False)
+        two.frame(2, b'two-', fin=False)
+        time.sleep(0.1)
+        one.frame(9, b'probe')
+        one.frame(0, b'first', fin=False)
+        two.frame(0, b'second')
+        one.frame(0, b'!')
+        # the whole message and nothing else, for each of them
+        self.assertEqual(two.recv_frame(), (2, b'two-second'))
+        self.assertEqual(one.recv_frame(), (10, b'probe'))
+        self.assertEqual(one.recv_frame(), (2, b'one-first!'))
+
+    def test_close_status_comes_back(self):
+        ws = self.ws('/ws')
+        ws.close_frame(4000)
+        self.assertEqual(ws.recv_close(), (4000, ''))
+
+    def test_message_size_is_limited_as_a_whole(self):
+        ws = self.ws('/ws')
+        # the default limit is 1024 KB: 3 frames under it, more than it together
+        chunk = b'x' * (400 * 1024)
+        ws.frame(2, chunk, fin=False)
+        ws.frame(0, chunk, fin=False)
+        ws.frame(0, chunk)
+        self.assertEqual(ws.recv_close()[0], 1009)
+
+
+class AsgiLifecycleTest(WebSocketTestCase):
     def test_idle_keepalive_connection_is_closed(self):
         server = Server('--asgi-keepalive', '1')
         self.addCleanup(server.stop)
@@ -589,6 +954,48 @@ class AsgiLifecycleTest(unittest.TestCase):
         payload = os.urandom(2 * 1024 * 1024)
         client.send(b'POST /echo HTTP/1.1\r\nHost: test\r\nContent-Length: %d\r\n\r\n' % len(payload) + payload)
         self.assertEqual(client.read_response()[2], payload)
+
+    def test_websocket_keepalive(self):
+        server = Server('--websockets-ping-freq', '1', '--websockets-pong-tolerance', '1')
+        self.addCleanup(server.stop)
+        # the application only waits: the pings come from the server itself
+        ws = self.ws('/ws/count')
+        for _ in range(2):
+            self.assertEqual(ws.recv_frame(), (9, b''))
+            ws.frame(10)
+        # a client that stops answering is dropped
+        self.assertEqual(ws.recv_frame(), (9, b''))
+        started = time.time()
+        self.assertTrue(ws.closed_by_server(wait=6))
+        self.assertGreater(time.time() - started, 0.9)
+
+    def test_websocket_message_size_limit(self):
+        server = Server('--websockets-max-size', '64')
+        self.addCleanup(server.stop)
+        ws = self.ws()
+        ws.binary(b'x' * 60000)
+        self.assertEqual(len(ws.recv_frame()[1]), 60000)
+        ws.binary(b'x' * 70000)
+        self.assertEqual(ws.recv_close()[0], 1009)
+        # in pieces it is the same message
+        ws = self.ws()
+        ws.frame(2, b'x' * 30000, fin=False)
+        ws.frame(0, b'x' * 30000, fin=False)
+        ws.frame(0, b'x' * 30000)
+        self.assertEqual(ws.recv_close()[0], 1009)
+
+    def test_graceful_reload_closes_websockets(self):
+        server = Server()
+        self.addCleanup(server.stop)
+        ws = self.ws()
+        ws.text('before')
+        self.assertEqual(ws.recv_frame(), (1, b'before'))
+        server.proc.send_signal(signal.SIGHUP)
+        # "service restart": the client is told to come back
+        self.assertEqual(ws.recv_close()[0], 1012)
+        ws.close_frame(1012)
+        self.assertTrue(ws.closed_by_server())
+        server.wait_ready()
 
     def test_startup_failure_is_logged(self):
         with self.assertRaises(RuntimeError) as raised:

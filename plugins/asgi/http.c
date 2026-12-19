@@ -80,6 +80,9 @@ static PyObject *asgi_var_tuple(struct wsgi_request *wsgi_req, char *addr_key, c
 }
 
 static void asgi_http_connection_header(struct asgi_conn *c, char *value, size_t len) {
+	if (asgi_has_token(value, len, "upgrade")) {
+		c->req_conn_upgrade = 1;
+	}
 	if (asgi_has_token(value, len, "close")) {
 		c->keepalive = 0;
 	}
@@ -144,6 +147,14 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 			if (c->is_http && asgi_has_token(value, vlen, "chunked"))
 				c->body_chunked = 1;
 		}
+		else if (klen == 7 && !memcmp(dst, "upgrade", 7)) {
+			if (asgi_has_token(value, vlen, "websocket"))
+				c->req_upgrade = 1;
+		}
+		else if (klen == 21 && !memcmp(dst, "sec-websocket-version", 21)) {
+			if (vlen == 2 && !memcmp(value, "13", 2))
+				c->req_ws_v13 = 1;
+		}
 		else if (klen == 6 && !memcmp(dst, "expect", 6)) {
 			if (c->is_http && c->http11 && asgi_has_token(value, vlen, "100-continue"))
 				c->expect_continue = 1;
@@ -161,8 +172,12 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 		Py_DECREF(pair);
 	}
 
-	Py_INCREF(uasgi.s_http);
-	if (asgi_dict_set(scope, uasgi.s_type, uasgi.s_http)) {
+	// a websocket handshake (RFC 6455 4.2.1)
+	c->ws = c->is_http && c->http11 && c->req_upgrade && c->req_conn_upgrade && wsgi_req->http_sec_websocket_key_len > 0 && wsgi_req->method_len == 3 && !memcmp(wsgi_req->method, "GET", 3);
+
+	PyObject *type = c->ws ? uasgi.s_websocket : uasgi.s_http;
+	Py_INCREF(type);
+	if (asgi_dict_set(scope, uasgi.s_type, type)) {
 		Py_DECREF(headers);
 		goto error;
 	}
@@ -204,15 +219,19 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 		goto error;
 
 	PyObject *scheme;
-	if (wsgi_req->scheme_len > 0) {
-		scheme = PyUnicode_DecodeLatin1(wsgi_req->scheme, wsgi_req->scheme_len, NULL);
-	}
-	else if (wsgi_req->https_len > 0 && uwsgi_strnicmp(wsgi_req->https, wsgi_req->https_len, "off", 3)) {
-		scheme = uasgi.s_https;
+	int secure = wsgi_req->https_len > 0 && uwsgi_strnicmp(wsgi_req->https, wsgi_req->https_len, "off", 3);
+	if (c->ws) {
+		if (wsgi_req->scheme_len > 0) {
+			secure = wsgi_req->scheme_len == 5 && !uwsgi_strnicmp(wsgi_req->scheme, 5, "https", 5);
+		}
+		scheme = secure ? uasgi.s_wss : uasgi.s_ws;
 		Py_INCREF(scheme);
 	}
+	else if (wsgi_req->scheme_len > 0) {
+		scheme = PyUnicode_DecodeLatin1(wsgi_req->scheme, wsgi_req->scheme_len, NULL);
+	}
 	else {
-		scheme = uasgi.s_http;
+		scheme = secure ? uasgi.s_https : uasgi.s_http;
 		Py_INCREF(scheme);
 	}
 	if (asgi_dict_set(scope, uasgi.s_scheme, scheme))
@@ -277,6 +296,9 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 		if (asgi_dict_set(scope, uasgi.s_state, PyDict_Copy(uasgi.state)))
 			goto error;
 	}
+
+	if (c->ws && asgi_ws_scope(c, scope))
+		goto error;
 
 	return scope;
 
@@ -495,7 +517,7 @@ PyObject *asgi_http_receive(struct asgi_conn *c, uint64_t gen) {
 }
 
 // the bytes of a bytes-like object: view must be released when *held is set
-static int asgi_bytes_view(PyObject *ob, char **data, size_t *len, Py_buffer *view, int *held) {
+int asgi_bytes_view(PyObject *ob, char **data, size_t *len, Py_buffer *view, int *held) {
 	*held = 0;
 	if (PyBytes_Check(ob)) {
 		*data = PyBytes_AS_STRING(ob);
@@ -515,9 +537,81 @@ static PyObject *asgi_http_done() {
 	return uasgi.done;
 }
 
-static PyObject *asgi_http_send_start(struct asgi_conn *c, PyObject *message) {
+/*
+	Add the application's response headers (an iterable of name/value pairs
+	of bytes) to the response being prepared, noting the ones that change
+	what the server does. Returns -1 with a Python exception set.
+*/
+int asgi_http_add_headers(struct asgi_conn *c, PyObject *headers) {
 	struct wsgi_request *wsgi_req = c->wsgi_req;
 	Py_ssize_t i;
+
+	if (headers == Py_None)
+		return 0;
+
+	PyObject *seq = PySequence_Fast(headers, "the response headers must be an iterable");
+	if (!seq)
+		return -1;
+	for (i = 0; i < PySequence_Fast_GET_SIZE(seq); i++) {
+		PyObject *pair = PySequence_Fast(PySequence_Fast_GET_ITEM(seq, i), "a response header must be a (name, value) pair");
+		if (!pair) {
+			Py_DECREF(seq);
+			return -1;
+		}
+		char *key = NULL, *value = NULL;
+		size_t klen = 0, vlen = 0;
+		Py_buffer kview, vview;
+		int kheld = 0, vheld = 0;
+		int failed = 1;
+
+		if (PySequence_Fast_GET_SIZE(pair) != 2) {
+			PyErr_SetString(PyExc_ValueError, "a response header must be a (name, value) pair");
+		}
+		else if (!asgi_bytes_view(PySequence_Fast_GET_ITEM(pair, 0), &key, &klen, &kview, &kheld) && !asgi_bytes_view(PySequence_Fast_GET_ITEM(pair, 1), &value, &vlen, &vview, &vheld)) {
+			if (!klen || klen > 0xffff || vlen > 0xffff) {
+				PyErr_SetString(PyExc_ValueError, "invalid response header size");
+			}
+			else {
+				// the headers that change what the server does
+				if (klen == 14 && !strncasecmp(key, "content-length", 14)) {
+					c->has_content_length = 1;
+				}
+				else if (klen == 17 && !strncasecmp(key, "transfer-encoding", 17)) {
+					if (asgi_has_token(value, vlen, "chunked"))
+						c->chunked_out = 1;
+				}
+				else if (klen == 10 && !strncasecmp(key, "connection", 10)) {
+					c->has_connection = 1;
+					if (asgi_has_token(value, vlen, "close"))
+						c->keepalive = 0;
+				}
+				else if (klen == 4 && !strncasecmp(key, "date", 4)) {
+					c->has_date = 1;
+				}
+				if (uwsgi_response_add_header(wsgi_req, key, klen, value, vlen)) {
+					PyErr_SetString(PyExc_RuntimeError, "unable to add a response header");
+				}
+				else {
+					failed = 0;
+				}
+			}
+		}
+		if (kheld)
+			PyBuffer_Release(&kview);
+		if (vheld)
+			PyBuffer_Release(&vview);
+		Py_DECREF(pair);
+		if (failed) {
+			Py_DECREF(seq);
+			return -1;
+		}
+	}
+	Py_DECREF(seq);
+	return 0;
+}
+
+PyObject *asgi_http_send_start(struct asgi_conn *c, PyObject *message) {
+	struct wsgi_request *wsgi_req = c->wsgi_req;
 
 	if (c->response_started) {
 		PyErr_SetString(PyExc_RuntimeError, "http.response.start has already been sent");
@@ -547,67 +641,8 @@ static PyObject *asgi_http_send_start(struct asgi_conn *c, PyObject *message) {
 	PyObject *headers = PyDict_GetItemWithError(message, uasgi.s_headers);
 	if (!headers && PyErr_Occurred())
 		return NULL;
-
-	if (headers && headers != Py_None) {
-		PyObject *seq = PySequence_Fast(headers, "the response headers must be an iterable");
-		if (!seq)
-			return NULL;
-		for (i = 0; i < PySequence_Fast_GET_SIZE(seq); i++) {
-			PyObject *pair = PySequence_Fast(PySequence_Fast_GET_ITEM(seq, i), "a response header must be a (name, value) pair");
-			if (!pair) {
-				Py_DECREF(seq);
-				return NULL;
-			}
-			char *key = NULL, *value = NULL;
-			size_t klen = 0, vlen = 0;
-			Py_buffer kview, vview;
-			int kheld = 0, vheld = 0;
-			int failed = 1;
-
-			if (PySequence_Fast_GET_SIZE(pair) != 2) {
-				PyErr_SetString(PyExc_ValueError, "a response header must be a (name, value) pair");
-			}
-			else if (!asgi_bytes_view(PySequence_Fast_GET_ITEM(pair, 0), &key, &klen, &kview, &kheld) && !asgi_bytes_view(PySequence_Fast_GET_ITEM(pair, 1), &value, &vlen, &vview, &vheld)) {
-				if (!klen || klen > 0xffff || vlen > 0xffff) {
-					PyErr_SetString(PyExc_ValueError, "invalid response header size");
-				}
-				else {
-					// the headers that change what the server does
-					if (klen == 14 && !strncasecmp(key, "content-length", 14)) {
-						c->has_content_length = 1;
-					}
-					else if (klen == 17 && !strncasecmp(key, "transfer-encoding", 17)) {
-						if (asgi_has_token(value, vlen, "chunked"))
-							c->chunked_out = 1;
-					}
-					else if (klen == 10 && !strncasecmp(key, "connection", 10)) {
-						c->has_connection = 1;
-						if (asgi_has_token(value, vlen, "close"))
-							c->keepalive = 0;
-					}
-					else if (klen == 4 && !strncasecmp(key, "date", 4)) {
-						c->has_date = 1;
-					}
-					if (uwsgi_response_add_header(wsgi_req, key, klen, value, vlen)) {
-						PyErr_SetString(PyExc_RuntimeError, "unable to add a response header");
-					}
-					else {
-						failed = 0;
-					}
-				}
-			}
-			if (kheld)
-				PyBuffer_Release(&kview);
-			if (vheld)
-				PyBuffer_Release(&vview);
-			Py_DECREF(pair);
-			if (failed) {
-				Py_DECREF(seq);
-				return NULL;
-			}
-		}
-		Py_DECREF(seq);
-	}
+	if (headers && asgi_http_add_headers(c, headers))
+		return NULL;
 
 	c->no_body = c->head_only || status < 200 || status == 204 || status == 304;
 	c->response_started = 1;
@@ -657,7 +692,7 @@ static int asgi_http_finish_head(struct asgi_conn *c, size_t body_len, int more_
 	return 0;
 }
 
-static PyObject *asgi_http_send_body(struct asgi_conn *c, PyObject *message) {
+PyObject *asgi_http_send_body(struct asgi_conn *c, PyObject *message) {
 	struct wsgi_request *wsgi_req = c->wsgi_req;
 	char *data = NULL;
 	size_t len = 0;
@@ -818,10 +853,9 @@ PyObject *asgi_http_send(struct asgi_conn *c, uint64_t gen, PyObject *message) {
 	return asgi_http_send_body(c, message);
 }
 
-// answer for the application when it failed before starting a response
-static void asgi_http_error_response(struct asgi_conn *c, int status) {
+// answer in place of the application, and close the connection ("header" may be NULL)
+void asgi_http_error_response(struct asgi_conn *c, int status, char *body, char *header, char *header_value) {
 	struct wsgi_request *wsgi_req = c->wsgi_req;
-	static char *body = "Internal Server Error";
 	struct iovec iov[2];
 	int cnt = 1;
 
@@ -834,6 +868,8 @@ static void asgi_http_error_response(struct asgi_conn *c, int status) {
 		goto fail;
 	if (uwsgi_response_add_content_length(wsgi_req, strlen(body)))
 		goto fail;
+	if (header && uwsgi_response_add_header(wsgi_req, header, strlen(header), header_value, strlen(header_value)))
+		goto fail;
 	if (c->is_http && c->http11 && uwsgi_response_add_header(wsgi_req, "Connection", 10, "close", 5))
 		goto fail;
 	if (uwsgi_response_finalize_headers(wsgi_req) != UWSGI_AGAIN)
@@ -841,7 +877,7 @@ static void asgi_http_error_response(struct asgi_conn *c, int status) {
 
 	iov[0].iov_base = wsgi_req->headers->buf;
 	iov[0].iov_len = wsgi_req->headers->pos;
-	if (!c->head_only) {
+	if (!c->head_only && body[0]) {
 		iov[1].iov_base = body;
 		iov[1].iov_len = strlen(body);
 		cnt = 2;
@@ -872,7 +908,7 @@ static void asgi_http_incomplete(struct asgi_conn *c) {
 	if (c->response_complete)
 		return;
 	if (!c->response_started) {
-		asgi_http_error_response(c, 500);
+		asgi_http_error_response(c, 500, "Internal Server Error", NULL, NULL);
 		return;
 	}
 	asgi_request_finish(c, 1);
@@ -913,6 +949,11 @@ void asgi_http_task_finished(struct asgi_conn *c, uint64_t gen, PyObject *task) 
 	if (c->response_complete)
 		return;
 
+	if (c->ws) {
+		asgi_ws_task_finished(c, failed);
+		return;
+	}
+
 	if (!failed) {
 		uwsgi_log("[asgi] the application returned without completing the response\n");
 	}
@@ -947,6 +988,16 @@ void asgi_http_dispatch(struct asgi_conn *c) {
 		return;
 	}
 
+	if (c->ws) {
+		// a handshake has no body: what follows it are frames
+		c->body_chunked = 0;
+		if (!c->req_ws_v13) {
+			Py_DECREF(scope);
+			asgi_http_error_response(c, 426, "Unsupported WebSocket version", "Sec-WebSocket-Version", "13");
+			return;
+		}
+	}
+
 	// the request body
 	if (!c->body_chunked) {
 		c->body_remaining = wsgi_req->post_cl;
@@ -979,8 +1030,11 @@ void asgi_http_dispatch(struct asgi_conn *c) {
 	}
 
 	uint64_t gen = c->gen;
-	PyObject *receive = asgi_callable_new(ASGI_CB_RECEIVE, c);
-	PyObject *send = asgi_callable_new(ASGI_CB_SEND, c);
+	PyObject *receive = asgi_callable_new(c->ws ? ASGI_CB_WS_RECEIVE : ASGI_CB_RECEIVE, c);
+	PyObject *send = asgi_callable_new(c->ws ? ASGI_CB_WS_SEND : ASGI_CB_SEND, c);
+	if (c->ws) {
+		asgi_ws_begin(c, receive);
+	}
 	PyObject *coro = NULL;
 	if (receive && send) {
 		PyObject *args[3] = { scope, receive, send };

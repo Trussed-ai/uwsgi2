@@ -2,7 +2,7 @@
 
 import asyncio
 
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -40,3 +40,19 @@ async def stream(chunks: int = 20, delay: float = 0):
         yield 'data: [DONE]\n\n'
 
     return StreamingResponse(events(), media_type='text/event-stream')
+
+
+@app.websocket('/ws')
+async def websocket_echo(websocket: WebSocket):
+    await websocket.accept(subprotocol='realtime' if 'realtime' in websocket.scope['subprotocols'] else None)
+    try:
+        while True:
+            message = await websocket.receive()
+            if message['type'] == 'websocket.disconnect':
+                break
+            if message.get('text') is not None:
+                await websocket.send_text(message['text'])
+            else:
+                await websocket.send_bytes(message['bytes'])
+    except WebSocketDisconnect:
+        pass
