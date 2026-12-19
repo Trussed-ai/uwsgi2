@@ -296,7 +296,7 @@ struct uwsgi_asgi {
 	PyObject *s_subprotocol;
 	PyObject *s_subprotocols;
 	PyObject *s_extensions;
-	PyObject *s_uwsgi;
+	PyObject *s_uasgi;
 	PyObject *s_start_time;
 	PyObject *s_websocket_http_response;
 

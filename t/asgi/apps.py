@@ -98,7 +98,7 @@ async def websocket(scope, receive, send):
         view = {k: scope[k] for k in ('type', 'scheme', 'path', 'http_version', 'subprotocols', 'root_path', 'client')}
         view['query_string'] = scope['query_string'].decode()
         view['extensions'] = sorted(scope['extensions'])
-        view['start_age'] = time.time() - scope['extensions']['uwsgi']['start_time']
+        view['start_age'] = time.time() - scope['extensions']['uasgi']['start_time']
         view['headers'] = [[k.decode('latin-1'), v.decode('latin-1')] for k, v in scope['headers']]
         view['state'] = dict(scope.get('state') or {})
         await send({'type': 'websocket.send', 'text': json.dumps(view)})
@@ -314,7 +314,7 @@ async def app(scope, receive, send):
 
     elif path == '/start-time':
         # when the engine says the request started, and when the application runs
-        start = scope['extensions']['uwsgi']['start_time']
+        start = scope['extensions']['uasgi']['start_time']
         await respond(send, json.dumps({'start': start, 'now': time.time()}).encode())
 
     elif path == '/twice':

@@ -392,7 +392,7 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 	{
 		PyObject *extensions = PyDict_New();
 		PyObject *ours = extensions ? PyDict_New() : NULL;
-		int failed = !ours || asgi_dict_set(ours, uasgi.s_start_time, PyFloat_FromDouble((double) ((int64_t) wsgi_req->start_of_request + uasgi.clock_offset) / 1e6)) || PyDict_SetItem(extensions, uasgi.s_uwsgi, ours) || PyDict_SetItem(scope, uasgi.s_extensions, extensions);
+		int failed = !ours || asgi_dict_set(ours, uasgi.s_start_time, PyFloat_FromDouble((double) ((int64_t) wsgi_req->start_of_request + uasgi.clock_offset) / 1e6)) || PyDict_SetItem(extensions, uasgi.s_uasgi, ours) || PyDict_SetItem(scope, uasgi.s_extensions, extensions);
 		Py_XDECREF(ours);
 		Py_XDECREF(extensions);
 		if (failed)

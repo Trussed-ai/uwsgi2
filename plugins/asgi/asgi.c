@@ -491,7 +491,7 @@ static void asgi_loop() {
 	uasgi.s_subprotocol = asgi_intern("subprotocol");
 	uasgi.s_subprotocols = asgi_intern("subprotocols");
 	uasgi.s_extensions = asgi_intern("extensions");
-	uasgi.s_uwsgi = asgi_intern("uwsgi");
+	uasgi.s_uasgi = asgi_intern("uasgi");
 	uasgi.s_start_time = asgi_intern("start_time");
 	uasgi.s_websocket_http_response = asgi_intern("websocket.http.response");
 

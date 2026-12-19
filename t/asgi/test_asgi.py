@@ -712,7 +712,7 @@ class AsgiWebSocketTest(WebSocketTestCase):
         self.assertEqual(scope['query_string'], 'a=1')
         self.assertEqual(scope['http_version'], '1.1')
         self.assertEqual(scope['subprotocols'], ['chat', 'realtime'])
-        self.assertEqual(scope['extensions'], ['uwsgi', 'websocket.http.response'])
+        self.assertEqual(scope['extensions'], ['uasgi', 'websocket.http.response'])
         self.assertTrue(0 <= scope['start_age'] < 1, scope['start_age'])
         self.assertIn(['x-custom', 'yes'], scope['headers'])
         self.assertEqual(scope['state'], {'started': 'yes'})
