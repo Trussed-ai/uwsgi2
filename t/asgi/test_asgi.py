@@ -904,6 +904,185 @@ class LegacyWebSocketTest(WebSocketTestCase):
         self.assertEqual(ws.recv_close()[0], 1009)
 
 
+class UnixClient(Client):
+    def __init__(self, path, timeout=10):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(timeout)
+        self.sock.connect(path)
+        self.buf = b''
+
+
+def uwsgi_scope(port, *extra_vars):
+    """The scope of a request sent to a uwsgi-protocol socket, as nginx's uwsgi_pass sends it."""
+    client = Client()
+    client.sock.close()
+    client.sock = socket.create_connection(('127.0.0.1', port), timeout=10)
+    try:
+        client.send(uwsgi_packet(
+            ('REQUEST_METHOD', 'GET'), ('REQUEST_URI', '/scope'), ('PATH_INFO', '/scope'), ('QUERY_STRING', ''),
+            ('SERVER_PROTOCOL', 'HTTP/1.1'), ('HTTP_HOST', 'test'), *extra_vars,
+        ))  # fmt: skip
+        return json.loads(client.read_response()[2])
+    finally:
+        client.close()
+
+
+def forwarded_scope(xff=None, xfp=None, ws=False, client=None):
+    """The scope of a request with forwarded headers; with ws, of a websocket handshake."""
+    headers = ''.join('X-Forwarded-For: %s\r\n' % v for v in ([xff] if isinstance(xff, str) else xff or ()))
+    if xfp is not None:
+        headers += 'X-Forwarded-Proto: %s\r\n' % xfp
+    if ws:
+        socket_ = WebSocket('/ws/scope', headers=headers)
+        try:
+            return json.loads(socket_.recv_frame()[1]), socket_.sock.getsockname()
+        finally:
+            socket_.close()
+    client = client or Client()
+    try:
+        _, _, body = client.get('/scope', headers)
+        return json.loads(body), client.sock.getsockname()
+    finally:
+        client.close()
+
+
+# the same values go through the engine and through uvicorn's middleware
+XFF_CASES = [
+    '203.0.113.7',
+    '203.0.113.7:4567',
+    '198.51.100.1, 203.0.113.7, 127.0.0.1',
+    '198.51.100.1,203.0.113.7',
+    '127.0.0.1, ::1',
+    '[2001:db8::1]:8080',
+    '[2001:db8::1]',
+    '[2001:db8::1]x',
+    '2001:db8::1',
+    '::1, 2001:db8::5',
+    '',
+    ' , ',
+    '203.0.113.7:abc',
+    '10.0.0.1:1:2',
+    'unknown, 127.0.0.1',
+    ['198.51.100.1', '203.0.113.7, 127.0.0.1'],
+]
+
+
+def uvicorn_client(xff, peer):
+    """What uvicorn's ProxyHeadersMiddleware makes of X-Forwarded-For, trusting its default proxies."""
+    import asyncio
+
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    seen = {}
+
+    async def app(scope, receive, send):
+        seen.update(scope)
+
+    values = [xff] if isinstance(xff, str) else xff
+    scope = {'type': 'http', 'client': peer, 'scheme': 'http', 'headers': [(b'x-forwarded-for', v.encode()) for v in values]}
+    asyncio.run(ProxyHeadersMiddleware(app, trusted_hosts='127.0.0.1,::1')(scope, None, None))
+    return list(seen['client'])
+
+
+class ProxyHeadersTest(unittest.TestCase):
+    def server(self, *args, env=None):
+        server = Server(*args, env=env)
+        self.addCleanup(server.stop)
+        return server
+
+    def test_default_trusts_loopback_like_uvicorn(self):
+        self.server()
+        try:
+            import uvicorn  # noqa: F401
+        except ImportError:
+            self.skipTest('uvicorn is not installed')
+        for xff in XFF_CASES:
+            with self.subTest(xff=xff):
+                scope, peer = forwarded_scope(xff)
+                self.assertEqual(scope['client'], uvicorn_client(xff, peer))
+
+    def test_forwarded_proto(self):
+        self.server()
+        for value, scheme in (('https', 'https'), (' https ', 'https'), ('http', 'http'), ('wss', 'wss'), ('ftp', 'http'), ('http, https', 'https')):
+            with self.subTest(value=value):
+                self.assertEqual(forwarded_scope(xfp=value)[0]['scheme'], scheme)
+        # a websocket follows it with its own schemes
+        self.assertEqual(forwarded_scope(xfp='https', ws=True)[0]['scheme'], 'wss')
+        self.assertEqual(forwarded_scope(xfp='http', ws=True)[0]['scheme'], 'ws')
+        scope, _ = forwarded_scope(xff='203.0.113.7', ws=True)
+        self.assertEqual(scope['type'], 'websocket')
+
+    def test_websocket_client(self):
+        self.server()
+        self.assertEqual(forwarded_websocket_client('203.0.113.7:99'), ['203.0.113.7', 99])
+
+    def test_untrusted_proxy_is_ignored(self):
+        for args, env in ((('--asgi-forwarded-allow-ips', '10.0.0.1'), None), (('--asgi-no-proxy-headers',), None), ((), {'FORWARDED_ALLOW_IPS': '10.0.0.1'})):
+            with self.subTest(args=args, env=env):
+                server = Server(*args, env=env)
+                try:
+                    scope, peer = forwarded_scope('203.0.113.7', xfp='https')
+                    self.assertEqual(scope['client'], list(peer))
+                    self.assertEqual(scope['scheme'], 'http')
+                finally:
+                    server.stop()
+
+    def test_networks_and_option_over_environment(self):
+        self.server('--asgi-forwarded-allow-ips', '127.0.0.0/8, 10.0.0.0/8', env={'FORWARDED_ALLOW_IPS': '10.0.0.1'})
+        self.assertEqual(forwarded_scope('203.0.113.9, 10.1.2.3, 127.0.0.5')[0]['client'], ['203.0.113.9', 0])
+
+    def test_trust_everyone(self):
+        self.server('--asgi-forwarded-allow-ips', '*')
+        # the left-most entry, whatever the others are
+        self.assertEqual(forwarded_scope('198.51.100.1, 203.0.113.7')[0]['client'], ['198.51.100.1', 0])
+
+    def test_unix_socket_clients(self):
+        path = tempfile.mktemp(prefix='uwsgi-asgi-', suffix='.sock')
+        self.server('--http-socket', path)
+        scope, _ = forwarded_scope('203.0.113.7', xfp='https', client=UnixClient(path))
+        self.assertEqual((scope['client'], scope['scheme']), (['203.0.113.7', 0], 'https'))
+
+    def test_unix_socket_clients_not_trusted(self):
+        path = tempfile.mktemp(prefix='uwsgi-asgi-', suffix='.sock')
+        self.server('--http-socket', path, '--asgi-forwarded-allow-ips', '127.0.0.1')
+        scope, _ = forwarded_scope('203.0.113.7', client=UnixClient(path))
+        self.assertIsNone(scope['client'])
+
+    def test_untrusted_clients_cannot_set_the_scheme(self):
+        # uWSGI copies these headers into the request for WSGI whoever sends them
+        self.server('--asgi-forwarded-allow-ips', '10.0.0.1')
+        scope, _ = forwarded_scope(xfp='https')
+        self.assertEqual(scope['scheme'], 'http')
+        client = Client()
+        self.addCleanup(client.close)
+        _, _, body = client.get('/scope', 'X-Forwarded-SSL: on\r\nX-Forwarded-Proto: https\r\n')
+        self.assertEqual(json.loads(body)['scheme'], 'http')
+
+    def test_uwsgi_socket(self):
+        uwsgi_port = PORT + 1
+        self.server('--socket', '127.0.0.1:%d' % uwsgi_port)
+        # the scheme comes from the front end's variables
+        self.assertEqual(uwsgi_scope(uwsgi_port, ('REQUEST_SCHEME', 'https'))['scheme'], 'https')
+        self.assertEqual(uwsgi_scope(uwsgi_port, ('HTTPS', 'on'))['scheme'], 'https')
+        self.assertEqual(uwsgi_scope(uwsgi_port, ('HTTPS', 'off'))['scheme'], 'http')
+        self.assertEqual(uwsgi_scope(uwsgi_port, ('REMOTE_ADDR', '203.0.113.50'), ('HTTP_X_FORWARDED_PROTO', 'https'))['scheme'], 'http')
+        # REMOTE_ADDR is the address the front end saw: trusted when it is a proxy
+        scope = uwsgi_scope(uwsgi_port, ('REMOTE_ADDR', '127.0.0.1'), ('REMOTE_PORT', '5000'),
+                            ('HTTP_X_FORWARDED_FOR', '198.51.100.1'), ('HTTP_X_FORWARDED_FOR', '203.0.113.7'))  # fmt: skip
+        self.assertEqual(scope['client'], ['203.0.113.7', 0])
+        scope = uwsgi_scope(uwsgi_port, ('REMOTE_ADDR', '203.0.113.50'), ('REMOTE_PORT', '5000'), ('HTTP_X_FORWARDED_FOR', '198.51.100.1'))
+        self.assertEqual(scope['client'], ['203.0.113.50', 5000])
+
+
+def forwarded_websocket_client(xff):
+    ws = WebSocket('/ws/scope', headers='X-Forwarded-For: %s\r\n' % xff)
+    try:
+        payload = json.loads(ws.recv_frame()[1])
+    finally:
+        ws.close()
+    return payload['client']
+
+
 class AsgiLifecycleTest(WebSocketTestCase):
     def test_idle_keepalive_connection_is_closed(self):
         server = Server('--asgi-keepalive', '1')

@@ -88,7 +88,7 @@ async def websocket(scope, receive, send):
     await send({'type': 'websocket.accept', 'subprotocol': subprotocol, 'headers': [(b'x-accepted', b'yes')]})
 
     if path == '/ws/scope':
-        view = {k: scope[k] for k in ('type', 'scheme', 'path', 'http_version', 'subprotocols', 'root_path')}
+        view = {k: scope[k] for k in ('type', 'scheme', 'path', 'http_version', 'subprotocols', 'root_path', 'client')}
         view['query_string'] = scope['query_string'].decode()
         view['extensions'] = sorted(scope['extensions'])
         view['headers'] = [[k.decode('latin-1'), v.decode('latin-1')] for k, v in scope['headers']]

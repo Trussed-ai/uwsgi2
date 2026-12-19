@@ -159,6 +159,8 @@ struct asgi_conn {
 	// ("host", port) of both ends, valid while the connection is open
 	PyObject *client;
 	PyObject *server;
+	// is the client of the connection a trusted proxy (-1: not known yet)
+	int8_t client_trusted;
 };
 
 struct asgi_callable {
@@ -179,6 +181,10 @@ struct uwsgi_asgi {
 	int no_lifespan;
 	int no_eager;
 	int loop_poll;
+	char *forwarded_allow_ips;
+	int no_proxy_headers;
+	// X-Forwarded-For and X-Forwarded-Proto are honoured from someone
+	int proxy_headers;
 
 	int app_id;
 	PyObject *callable;
@@ -325,6 +331,13 @@ void asgi_ws_task_finished(struct asgi_conn *, int);
 void asgi_ws_going_away(struct asgi_conn *);
 void asgi_ws_tick(struct asgi_conn *, time_t);
 void asgi_ws_free_messages(struct asgi_msg *);
+
+// proxy.c
+void asgi_proxy_init(void);
+int asgi_proxy_trusted(const char *, size_t);
+int asgi_proxy_trusted_unix(void);
+int asgi_proxy_client(char *, size_t, char **, size_t *, long *);
+PyObject *asgi_proxy_scheme(char *, size_t, int);
 
 // lifespan.c
 int asgi_lifespan_startup(void);

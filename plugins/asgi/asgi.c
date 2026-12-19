@@ -34,6 +34,8 @@ static struct uwsgi_option asgi_options[] = {
 	{"asgi-keepalive", required_argument, 0, "seconds an idle HTTP keep-alive connection is kept open (default 5)", uwsgi_opt_set_int, &uasgi.keepalive_timeout, 0},
 	{"asgi-no-lifespan", no_argument, 0, "do not run the ASGI lifespan protocol", uwsgi_opt_true, &uasgi.no_lifespan, 0},
 	{"asgi-loop-poll", no_argument, 0, "let the event loop watch every connection (add_reader/add_writer) instead of the engine's own epoll set", uwsgi_opt_true, &uasgi.loop_poll, 0},
+	{"asgi-forwarded-allow-ips", required_argument, 0, "proxies whose X-Forwarded-For and X-Forwarded-Proto are trusted: addresses and networks separated by commas, \"unix\" for clients of unix sockets, \"*\" for anyone (default: $FORWARDED_ALLOW_IPS, else 127.0.0.1,::1,unix)", uwsgi_opt_set_str, &uasgi.forwarded_allow_ips, 0},
+	{"asgi-no-proxy-headers", no_argument, 0, "ignore X-Forwarded-For and X-Forwarded-Proto", uwsgi_opt_true, &uasgi.no_proxy_headers, 0},
 	{"asgi-no-eager", no_argument, 0, "start each request task through the event loop instead of running it at once", uwsgi_opt_true, &uasgi.no_eager, 0},
 	{0, 0, 0, 0, 0, 0, 0},
 };
@@ -473,6 +475,8 @@ static void asgi_loop() {
 		Py_DECREF(poll_cb);
 	}
 #endif
+
+	asgi_proxy_init();
 
 	// the application starts before the first connection is taken
 	if (asgi_lifespan_startup()) {

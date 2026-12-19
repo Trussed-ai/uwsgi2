@@ -239,6 +239,7 @@ void asgi_conn_setup(struct asgi_conn *c, struct wsgi_request *wsgi_req) {
 	c->polled = 0;
 	c->in_process = 0;
 	c->is_http = wsgi_req->socket->proto == uwsgi_proto_http_parser;
+	c->client_trusted = -1;
 	asgi_conn_reset_request(c);
 	asgi_buf_reset(&c->carry);
 	c->deadline = uwsgi_now() + uwsgi.socket_timeout;
@@ -275,6 +276,7 @@ static void asgi_conn_release(struct asgi_conn *c) {
 	asgi_buf_reset(&c->carry);
 	asgi_buf_reset(&c->out);
 	Py_CLEAR(c->client);
+	c->client_trusted = -1;
 	Py_CLEAR(c->server);
 
 	uwsgi.async_queue_unused_ptr++;

@@ -17,4 +17,4 @@ CFLAGS = ['-I' + path for path in paths]
 LDFLAGS = []
 LIBS = []
 
-GCC_LIST = ['asgi', 'conn', 'http', 'types', 'lifespan', 'ws']
+GCC_LIST = ['asgi', 'conn', 'http', 'types', 'lifespan', 'ws', 'proxy']

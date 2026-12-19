@@ -44,29 +44,50 @@ static char *asgi_http_date() {
 	return uasgi.date;
 }
 
+// the address (in "ip") and port of an IP socket address; -1 for anything else
+static int asgi_addr_text(struct sockaddr *sa, char *ip, size_t ip_size, int *port) {
+	if (sa->sa_family == AF_INET) {
+		struct sockaddr_in *sin = (struct sockaddr_in *) sa;
+		if (!inet_ntop(AF_INET, &sin->sin_addr, ip, ip_size))
+			return -1;
+		*port = ntohs(sin->sin_port);
+		return 0;
+	}
+#ifdef AF_INET6
+	if (sa->sa_family == AF_INET6) {
+		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) sa;
+		if (!inet_ntop(AF_INET6, &sin6->sin6_addr, ip, ip_size))
+			return -1;
+		*port = ntohs(sin6->sin6_port);
+		return 0;
+	}
+#endif
+	return -1;
+}
+
 // ("address", port) for an IP socket address, None for anything else
 static PyObject *asgi_addr_tuple(struct sockaddr *sa) {
 	char ip[INET6_ADDRSTRLEN + 1];
 	int port = 0;
-
-	if (sa->sa_family == AF_INET) {
-		struct sockaddr_in *sin = (struct sockaddr_in *) sa;
-		if (!inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof(ip)))
-			Py_RETURN_NONE;
-		port = ntohs(sin->sin_port);
-	}
-#ifdef AF_INET6
-	else if (sa->sa_family == AF_INET6) {
-		struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *) sa;
-		if (!inet_ntop(AF_INET6, &sin6->sin6_addr, ip, sizeof(ip)))
-			Py_RETURN_NONE;
-		port = ntohs(sin6->sin6_port);
-	}
-#endif
-	else {
+	if (asgi_addr_text(sa, ip, sizeof(ip), &port))
 		Py_RETURN_NONE;
-	}
 	return Py_BuildValue("(si)", ip, port);
+}
+
+// is the client of an HTTP connection a trusted proxy? It is the same for all of its requests
+static int asgi_conn_client_trusted(struct asgi_conn *c) {
+	if (c->client_trusted < 0) {
+		struct sockaddr *sa = (struct sockaddr *) &c->wsgi_req->client_addr;
+		char ip[INET6_ADDRSTRLEN + 1];
+		int port = 0;
+		if (sa->sa_family == AF_UNIX)
+			c->client_trusted = asgi_proxy_trusted_unix();
+		else if (!asgi_addr_text(sa, ip, sizeof(ip), &port))
+			c->client_trusted = asgi_proxy_trusted(ip, strlen(ip));
+		else
+			c->client_trusted = 0;
+	}
+	return c->client_trusted;
 }
 
 // ("address", port) from a pair of uwsgi vars
@@ -99,6 +120,10 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 	PyObject *scope = PyDict_New();
 	if (!scope)
 		return NULL;
+
+	// X-Forwarded-For (repeated headers joined like uvicorn does) and X-Forwarded-Proto
+	char *xff = NULL, *xff_joined = NULL, *xfp = NULL;
+	size_t xff_len = 0, xfp_len = 0;
 
 	PyObject *headers = PyList_New(0);
 	if (!headers)
@@ -146,6 +171,22 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 		else if (klen == 17 && !memcmp(dst, "transfer-encoding", 17)) {
 			if (c->is_http && asgi_has_token(value, vlen, "chunked"))
 				c->body_chunked = 1;
+		}
+		else if (klen == 15 && !memcmp(dst, "x-forwarded-for", 15)) {
+			if (!xff) {
+				xff = value;
+				xff_len = vlen;
+			}
+			else {
+				char *joined = uwsgi_concat3n(xff, xff_len, ", ", 2, value, vlen);
+				free(xff_joined);
+				xff = xff_joined = joined;
+				xff_len += 2 + vlen;
+			}
+		}
+		else if (klen == 17 && !memcmp(dst, "x-forwarded-proto", 17)) {
+			xfp = value;
+			xfp_len = vlen;
 		}
 		else if (klen == 7 && !memcmp(dst, "upgrade", 7)) {
 			if (asgi_has_token(value, vlen, "websocket"))
@@ -223,22 +264,32 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 	if (asgi_dict_set(scope, uasgi.s_method, method))
 		goto error;
 
-	PyObject *scheme;
-	int secure = wsgi_req->https_len > 0 && uwsgi_strnicmp(wsgi_req->https, wsgi_req->https_len, "off", 3);
-	if (c->ws) {
-		if (wsgi_req->scheme_len > 0) {
-			secure = wsgi_req->scheme_len == 5 && !uwsgi_strnicmp(wsgi_req->scheme, 5, "https", 5);
+	/*
+		The scheme: plain on an HTTP socket, what the front end says on a uwsgi
+		(or scgi) socket. uWSGI's own request parsing also copies X-Forwarded-Proto
+		into wsgi_req->scheme and X-Forwarded-SSL into wsgi_req->https, from
+		whoever sends them: they are not used, X-Forwarded-Proto is honoured
+		below from trusted proxies only.
+	*/
+	int secure = 0;
+	if (!c->is_http) {
+		uint16_t vlen = 0;
+		char *v = uwsgi_get_var(wsgi_req, "UWSGI_SCHEME", 12, &vlen);
+		if (!v)
+			v = uwsgi_get_var(wsgi_req, "REQUEST_SCHEME", 14, &vlen);
+		if (v) {
+			secure = vlen == 5 && !uwsgi_strnicmp(v, 5, "https", 5);
 		}
+		else if ((v = uwsgi_get_var(wsgi_req, "HTTPS", 5, &vlen))) {
+			secure = vlen > 0 && uwsgi_strnicmp(v, vlen, "off", 3);
+		}
+	}
+	PyObject *scheme;
+	if (c->ws)
 		scheme = secure ? uasgi.s_wss : uasgi.s_ws;
-		Py_INCREF(scheme);
-	}
-	else if (wsgi_req->scheme_len > 0) {
-		scheme = PyUnicode_DecodeLatin1(wsgi_req->scheme, wsgi_req->scheme_len, NULL);
-	}
-	else {
+	else
 		scheme = secure ? uasgi.s_https : uasgi.s_http;
-		Py_INCREF(scheme);
-	}
+	Py_INCREF(scheme);
 	if (asgi_dict_set(scope, uasgi.s_scheme, scheme))
 		goto error;
 
@@ -265,6 +316,7 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 		goto error;
 
 	PyObject *client, *server;
+	int trusted = 0;
 	if (c->is_http) {
 		// both ends of an HTTP connection are the same for all of its requests
 		if (!c->client) {
@@ -285,10 +337,40 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 		server = c->server;
 		Py_XINCREF(client);
 		Py_XINCREF(server);
+		if (uasgi.proxy_headers && (xff || xfp))
+			trusted = asgi_conn_client_trusted(c);
 	}
 	else {
+		// behind a uwsgi or scgi front end the client is what the front end says
 		client = asgi_var_tuple(wsgi_req, "REMOTE_ADDR", "REMOTE_PORT");
 		server = asgi_var_tuple(wsgi_req, "SERVER_NAME", "SERVER_PORT");
+		if (uasgi.proxy_headers && (xff || xfp)) {
+			uint16_t addr_len = 0;
+			char *addr = uwsgi_get_var(wsgi_req, "REMOTE_ADDR", 11, &addr_len);
+			trusted = addr ? asgi_proxy_trusted(addr, addr_len) : asgi_proxy_trusted(NULL, 0);
+		}
+	}
+
+	if (trusted && xff) {
+		char *host = NULL;
+		size_t host_len = 0;
+		long port = 0;
+		if (asgi_proxy_client(xff, xff_len, &host, &host_len, &port)) {
+			Py_XDECREF(client);
+			client = Py_BuildValue("(s#l)", host, (Py_ssize_t) host_len, port);
+			if (!client) {
+				Py_XDECREF(server);
+				goto error;
+			}
+		}
+	}
+	if (trusted && xfp) {
+		PyObject *forwarded_scheme = asgi_proxy_scheme(xfp, xfp_len, c->ws);
+		if (forwarded_scheme && PyDict_SetItem(scope, uasgi.s_scheme, forwarded_scheme)) {
+			Py_XDECREF(client);
+			Py_XDECREF(server);
+			goto error;
+		}
 	}
 	if (asgi_dict_set(scope, uasgi.s_client, client)) {
 		Py_XDECREF(server);
@@ -305,9 +387,11 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 	if (c->ws && asgi_ws_scope(c, scope))
 		goto error;
 
+	free(xff_joined);
 	return scope;
 
 error:
+	free(xff_joined);
 	Py_DECREF(scope);
 	return NULL;
 }
