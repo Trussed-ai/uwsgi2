@@ -268,7 +268,7 @@ uwsgi.get_logvar('request_id')                  # b'...' or None
 ## Not supported
 
 HTTP/2, TLS on uWSGI's own sockets, permessage-deflate, the
-`http.response.trailers`, `http.response.zerocopy` and
+`http.response.trailers`, `http.response.zerocopysend` and
 `http.response.pathsend` extensions, and the old uWSGI WebSocket API
 (`uwsgi.websocket_handshake()` and friends) inside ASGI applications.
 
