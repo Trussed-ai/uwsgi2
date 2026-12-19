@@ -1,8 +1,9 @@
 #!/bin/bash
 #
 # The uWSGI asgi engine against uvicorn[standard] (httptools, uvloop and the
-# websockets library), one worker each, serving the same ASGI application,
-# with and without nginx in front.
+# websockets library) and Granian (Rust: hyper and tokio, with uvloop), one
+# worker each, serving the same ASGI application, with and without nginx in
+# front.
 #
 #   t/asgi/bench/bench.sh [seconds per case] [rounds]
 #
@@ -27,14 +28,16 @@
 #
 # Environment:
 #   VIA, CASES, APPS
-#   SERVERS     what to compare, the first one is the reference (default "uvicorn engine"):
-#               uvicorn, engine, engine-nobatch (the engine with --asgi-no-write-batching)
+#   SERVERS     what to compare, the first one is the reference (default "uvicorn granian engine"):
+#               uvicorn, granian, engine, engine-nobatch (the engine with --asgi-no-write-batching)
 #   NGINX       nginx binary (default: the one in PATH, else /usr/sbin/nginx)
 #   WRK         wrk binary (default: .tools/wrk in the repository)
-#   VENV        virtualenv with uvicorn[standard] and fastapi (default: the aggregator's)
+#   VENV        virtualenv with the packages of requirements.txt (default: .tools/bench-venv
+#               in the repository, made by setup_venv.sh)
 #   PIN         1 (default): backend on CPU 0, nginx on CPUs 1-2, the client on CPU 3
 #               (CPUs 2-3 when direct); 0: no pinning
 #   UWSGI_ARGS  extra options for the engine
+#   GRANIAN_ARGS  extra options for Granian
 #   OUT         a file to keep the raw results in (tab-separated)
 #
 # nginx runs as a private instance (its own config, ports and temporary
@@ -51,20 +54,20 @@ cd "$(dirname "$0")"
 ROOT=$(cd ../../.. && pwd)
 HERE=$(pwd)
 WRK=${WRK:-$ROOT/.tools/wrk}
-VENV=${VENV:-/home/web/tc-dp/aggregator/.venv}
+VENV=${VENV:-$ROOT/.tools/bench-venv}
 PYTHON=$VENV/bin/python
 NGINX=${NGINX:-$(command -v nginx || echo /usr/sbin/nginx)}
 VIA=${VIA:-direct nginx-tcp nginx-unix}
 CASES=${CASES:-get post stream close ws ws1 ws16k}
 APPS=${APPS:-hello}
-SERVERS=${SERVERS:-uvicorn engine}
+SERVERS=${SERVERS:-uvicorn granian engine}
 DURATION=${1:-10}
 ROUNDS=${2:-2}
 PIN=${PIN:-1}
 [ "$(nproc)" -lt 4 ] && PIN=0
 
 for tool in "$WRK" "$PYTHON" "$ROOT/uwsgi"; do
-	[ -x "$tool" ] || { echo "missing: $tool" >&2; exit 1; }
+	[ -x "$tool" ] || { echo "missing: $tool (setup_venv.sh makes the virtualenv)" >&2; exit 1; }
 done
 case "$VIA" in *nginx*) [ -x "$NGINX" ] || { echo "missing: $NGINX" >&2; exit 1; } ;; esac
 
@@ -184,7 +187,12 @@ start_backend() {
 		echo "port 7591 is taken by another process" >&2
 		return 1
 	fi
-	if [ "$1" != uvicorn ]; then
+	if [ "$1" = granian ]; then
+		local listen=(--host 127.0.0.1 --port 7591)
+		[ "$2" = nginx-unix ] && listen=(--uds "$address")
+		cmd=("$VENV/bin/granian" --interface asgi --workers 1 --loop uvloop --http 1 --backlog 1024
+			--log-level warning "${listen[@]}" ${GRANIAN_ARGS:-} "$(module "$3")")
+	elif [ "$1" != uvicorn ]; then
 		# shellcheck disable=SC2206
 		cmd=("$ROOT/uwsgi" --http-socket "$address" --asgi "$(module "$3")" --chdir "$HERE" --master --workers 1
 			--virtualenv "$VENV" --die-on-term --disable-logging --listen 1024 ${UWSGI_ARGS:-})
@@ -213,7 +221,8 @@ start_backend() {
 	return 1
 }
 
-# the process that serves requests: the engine's worker, or uvicorn itself
+# the process that serves requests: the worker of the engine or of Granian
+# (with all its threads), or uvicorn itself
 serving_pid() {
 	local child
 	child=$(pgrep -P "$BACKEND_PID" | head -1)
@@ -323,7 +332,7 @@ run_cases() {
 # ---------------------------------------------------------------- run
 
 case "$VIA" in *nginx*) start_nginx ;; esac
-versions=$("$PYTHON" -c 'import sys, uvicorn, websockets; print("python %d.%d.%d, uvicorn %s, websockets %s" % (sys.version_info[:3] + (uvicorn.__version__, websockets.__version__)))')
+versions=$("$PYTHON" -c 'import sys, importlib.metadata as m; print("python %d.%d.%d, " % sys.version_info[:3] + ", ".join("%s %s" % (p, m.version(p)) for p in ("uvicorn", "granian", "uvloop", "websockets")))')
 echo "$versions${NGINX_RUNNING:+, nginx $("$NGINX" -v 2>&1 | sed 's/.*\///')}"
 echo "$(nproc) CPUs ($(awk -F': ' '/model name/ { print $2; exit }' /proc/cpuinfo)), ${DURATION}s per case, $ROUNDS round(s), pinned: $([ "$PIN" = 1 ] && echo yes || echo no)"
 echo "client: wrk -t2 -c64 for HTTP, ws_bench.py for WebSockets (one process per client CPU)"

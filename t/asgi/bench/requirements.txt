@@ -1,0 +1,10 @@
+# The benchmark's virtualenv (see setup_venv.sh). uvicorn and FastAPI are
+# pinned to what the aggregator runs; granian is the newest at the time.
+uvicorn[standard]==0.57.0
+uvloop==0.23.0
+httptools==0.8.0
+websockets==16.1
+fastapi==0.137.0
+starlette==1.3.1
+pydantic==2.13.4
+granian
