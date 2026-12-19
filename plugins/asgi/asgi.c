@@ -222,9 +222,9 @@ void asgi_sweep() {
 
 void asgi_check_stopped() {
 	if (uasgi.stopping && uasgi.busy <= 0) {
-		PyObject *ret = PyObject_CallMethod(uasgi.loop, "stop", NULL);
+		PyObject *ret = PyObject_CallMethod(uasgi.serving, "stop", NULL);
 		if (!ret) {
-			asgi_print_exception("loop.stop()");
+			asgi_print_exception("stopping the loop");
 			return;
 		}
 		Py_DECREF(ret);
@@ -594,7 +594,10 @@ static void asgi_loop() {
 		uwsgi_pyexit;
 	asgi_sweep_schedule();
 
-	PyObject *ret = PyObject_CallMethod(uasgi.loop, "run_forever", NULL);
+	// serve until asgi_check_stopped(), with a main task like asyncio.run() has (see lifespan.c)
+	PyObject *main = PyObject_CallMethod(uasgi.serving, "main", NULL);
+	PyObject *ret = main ? PyObject_CallMethod(uasgi.loop, "run_until_complete", "O", main) : NULL;
+	Py_XDECREF(main);
 	if (!ret) {
 		asgi_print_exception("event loop");
 	}

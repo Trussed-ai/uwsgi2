@@ -436,6 +436,17 @@ class AsgiTest(unittest.TestCase):
         self.assertEqual(client._exactly(5), b'aaa\r\n')
         self.assertLess(time.time() - started, 0.5)
 
+    def test_worker_threads_outlive_requests(self):
+        # anyio (Starlette's run_in_threadpool, FastAPI's sync code) ties its worker threads
+        # to the task the loop was started with: the same thread serves request after request
+        numbers = set()
+        for _ in range(5):
+            status, _, body = get('/to-thread')
+            if status == 501:
+                self.skipTest('anyio is not installed')
+            numbers.add(body)
+        self.assertEqual(len(numbers), 1, numbers)
+
     def test_start_time_extension(self):
         client = Client()
         self.addCleanup(client.close)

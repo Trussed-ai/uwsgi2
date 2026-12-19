@@ -9,6 +9,13 @@
 	loop.run_until_complete(). The same goes for what is left on the loop
 	when the worker stops.
 
+	In between, the loop serves requests in loop.run_until_complete() of
+	Serving.main(), the way asyncio.run() runs a main task: libraries look
+	for that task. anyio (Starlette's run_in_threadpool, FastAPI's sync
+	endpoints and dependencies) ties its worker threads to it; without one,
+	it would scan every task on each call and tie its threads to the
+	request's task, which ends them with the request.
+
 */
 
 static const char *asgi_lifespan_source =
@@ -24,6 +31,17 @@ static const char *asgi_lifespan_source =
 	"        loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))\n"
 	"    loop.run_until_complete(loop.shutdown_asyncgens())\n"
 	"    loop.run_until_complete(loop.shutdown_default_executor())\n"
+	"\n"
+	"\n"
+	"class Serving:\n"
+	"    def __init__(self):\n"
+	"        self.stopped = asyncio.Event()\n"
+	"\n"
+	"    async def main(self):\n"
+	"        await self.stopped.wait()\n"
+	"\n"
+	"    def stop(self):\n"
+	"        self.stopped.set()\n"
 	"\n"
 	"\n"
 	"class Lifespan:\n"
@@ -119,6 +137,13 @@ int asgi_lifespan_startup() {
 
 	uasgi.close_loop = PyDict_GetItemString(globals, "close_loop");
 	Py_XINCREF(uasgi.close_loop);
+
+	PyObject *serving_class = PyDict_GetItemString(globals, "Serving");
+	uasgi.serving = serving_class ? PyObject_CallNoArgs(serving_class) : NULL;
+	if (!uasgi.serving) {
+		Py_DECREF(globals);
+		return -1;
+	}
 
 	if (uasgi.no_lifespan) {
 		Py_DECREF(globals);

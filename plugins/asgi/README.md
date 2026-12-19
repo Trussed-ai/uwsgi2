@@ -122,6 +122,12 @@ worker takes its first connection, `lifespan.shutdown` after its last request.
 - **`scope['state']`:** what the startup puts in `scope['state']` is copied
   (shallow) into the scope of every request.
 
+Between startup and shutdown, the loop serves requests inside a main task,
+started with `loop.run_until_complete()` the way `asyncio.run()` starts its
+own. Libraries look for that task: anyio, which runs Starlette's
+`run_in_threadpool` and FastAPI's sync endpoints and dependencies, keeps its
+worker threads alive as long as that task, from one request to the next.
+
 ## The scope
 
 HTTP and WebSocket scopes have the keys the ASGI specification gives them:

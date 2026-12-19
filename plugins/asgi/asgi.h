@@ -243,6 +243,8 @@ struct uwsgi_asgi {
 	PyObject *tasks;
 	PyObject *lifespan;
 	PyObject *close_loop;
+	// the main task of the loop while it serves requests (lifespan.c)
+	PyObject *serving;
 	PyObject *state;
 	PyObject *sweep_cb;
 

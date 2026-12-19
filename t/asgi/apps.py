@@ -1,8 +1,10 @@
 """ASGI application used by test_asgi.py: one behaviour per path."""
 
 import asyncio
+import itertools
 import json
 import os
+import threading
 import time
 from urllib.parse import parse_qs
 
@@ -188,6 +190,16 @@ async def websocket(scope, receive, send):
             await send({'type': 'websocket.send', 'bytes': message['bytes']})
 
 
+THREADS = threading.local()
+THREAD_COUNT = itertools.count(1)
+
+
+def thread_number():
+    if not hasattr(THREADS, 'number'):
+        THREADS.number = next(THREAD_COUNT)
+    return THREADS.number
+
+
 async def child_logvar(value):
     import uwsgi
 
@@ -316,6 +328,14 @@ async def app(scope, receive, send):
         # when the engine says the request started, and when the application runs
         start = scope['extensions']['uasgi']['start_time']
         await respond(send, json.dumps({'start': start, 'now': time.time()}).encode())
+
+    elif path == '/to-thread':
+        # which of anyio's worker threads runs the call: a thread-local number per thread
+        try:
+            import anyio.to_thread
+        except ImportError:
+            return await respond(send, b'no anyio', status=501)
+        await respond(send, str(await anyio.to_thread.run_sync(thread_number)).encode())
 
     elif path == '/twice':
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})
