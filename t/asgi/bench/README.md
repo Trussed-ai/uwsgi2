@@ -9,6 +9,7 @@ t/asgi/bench/bench.sh                  # 10 s per case, 2 rounds, every path and
 t/asgi/bench/bench.sh 5 1              # quicker
 VIA=direct CASES="get ws" t/asgi/bench/bench.sh
 APPS="hello fastapi" OUT=results.tsv t/asgi/bench/bench.sh
+SERVERS="uvicorn engine-nobatch engine" t/asgi/bench/bench.sh   # write batching off and on
 ```
 
 The header of `bench.sh` lists the paths, cases and environment variables.
