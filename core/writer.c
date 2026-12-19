@@ -200,7 +200,15 @@ int uwsgi_response_add_header_force(struct wsgi_request *wsgi_req, char *key, ui
         return uwsgi_response_add_header_do(wsgi_req, key, key_len, value, value_len);
 }
 
-static int uwsgi_response_write_headers_do0(struct wsgi_request *wsgi_req) {
+/*
+	Complete the response headers buffer (response routes, additional headers
+	and the protocol's terminator) without writing it.
+
+	Returns UWSGI_AGAIN when wsgi_req->headers is ready to be sent, UWSGI_OK
+	when there is nothing to send, -1 on error. Loop engines that do their own
+	non-blocking writes call it directly.
+*/
+int uwsgi_response_finalize_headers(struct wsgi_request *wsgi_req) {
 	if (wsgi_req->headers_sent || !wsgi_req->headers || wsgi_req->response_size || wsgi_req->write_errors) {
 		return UWSGI_OK;
 	}
@@ -237,7 +245,7 @@ static int uwsgi_response_write_headers_do0(struct wsgi_request *wsgi_req) {
 
 int uwsgi_response_write_headers_do(struct wsgi_request *wsgi_req) {
 
-	int ret = uwsgi_response_write_headers_do0(wsgi_req);
+	int ret = uwsgi_response_finalize_headers(wsgi_req);
 	if (ret != UWSGI_AGAIN) return ret;
 
 	for(;;) {
@@ -278,7 +286,7 @@ static int uwsgi_response_writev_headers_and_body_do(struct wsgi_request *wsgi_r
 
 	struct iovec iov[2];
 
-        int ret = uwsgi_response_write_headers_do0(wsgi_req);
+        int ret = uwsgi_response_finalize_headers(wsgi_req);
         if (ret != UWSGI_AGAIN) return ret;
 
 	iov[0].iov_base = wsgi_req->headers->buf;

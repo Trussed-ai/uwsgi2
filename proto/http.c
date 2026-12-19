@@ -437,39 +437,19 @@ clear:
 
 
 
-static int uwsgi_proto_http_parser(struct wsgi_request *wsgi_req) {
+/*
+	Parse "len" bytes that the caller has already placed in
+	wsgi_req->proto_parser_buf at wsgi_req->proto_parser_pos.
+
+	This is the part of the HTTP parser that does no I/O: loop engines that
+	own the socket (and may hold bytes read ahead of the current request,
+	as with keep-alive and pipelining) feed the parser through it.
+*/
+int uwsgi_proto_http_parser_feed(struct wsgi_request *wsgi_req, ssize_t len) {
 
 	ssize_t j;
 	char *ptr;
 
-	// first round ? (wsgi_req->proto_parser_buf is freed at the end of the request)
-	if (!wsgi_req->proto_parser_buf) {
-		wsgi_req->proto_parser_buf = uwsgi_malloc(uwsgi.buffer_size);
-	}
-
-	if (uwsgi.buffer_size - wsgi_req->proto_parser_pos == 0) {
-		uwsgi_log("invalid HTTP request size (max %u)...skip\n", uwsgi.buffer_size);
-		return -1;
-	}
-
-	ssize_t len = read(wsgi_req->fd, wsgi_req->proto_parser_buf + wsgi_req->proto_parser_pos, uwsgi.buffer_size - wsgi_req->proto_parser_pos);
-	if (len > 0) {
-		goto parse;
-	}
-	if (len < 0) {
-		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS) {
-                	return UWSGI_AGAIN;
-                }
-		uwsgi_error("uwsgi_proto_http_parser()");
-		return -1;
-	}
-	// mute on 0 len...
-	if (wsgi_req->proto_parser_pos > 0) {
-		uwsgi_log("uwsgi_proto_http_parser() -> client closed connection\n");
-	}
-	return -1;
-
-parse:
 	ptr = wsgi_req->proto_parser_buf + wsgi_req->proto_parser_pos;
 	wsgi_req->proto_parser_pos += len;
 
@@ -746,6 +726,36 @@ int uwsgi_is_full_http(struct uwsgi_buffer *ub) {
 	}
 
 	return 0;
+}
+
+int uwsgi_proto_http_parser(struct wsgi_request *wsgi_req) {
+
+	// first round ? (wsgi_req->proto_parser_buf is freed at the end of the request)
+	if (!wsgi_req->proto_parser_buf) {
+		wsgi_req->proto_parser_buf = uwsgi_malloc(uwsgi.buffer_size);
+	}
+
+	if (uwsgi.buffer_size - wsgi_req->proto_parser_pos == 0) {
+		uwsgi_log("invalid HTTP request size (max %u)...skip\n", uwsgi.buffer_size);
+		return -1;
+	}
+
+	ssize_t len = read(wsgi_req->fd, wsgi_req->proto_parser_buf + wsgi_req->proto_parser_pos, uwsgi.buffer_size - wsgi_req->proto_parser_pos);
+	if (len > 0) {
+		return uwsgi_proto_http_parser_feed(wsgi_req, len);
+	}
+	if (len < 0) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS) {
+                	return UWSGI_AGAIN;
+                }
+		uwsgi_error("uwsgi_proto_http_parser()");
+		return -1;
+	}
+	// mute on 0 len...
+	if (wsgi_req->proto_parser_pos > 0) {
+		uwsgi_log("uwsgi_proto_http_parser() -> client closed connection\n");
+	}
+	return -1;
 }
 
 void uwsgi_proto_http_setup(struct uwsgi_socket *uwsgi_sock) {

@@ -11,6 +11,8 @@
 #define PYTHON_APP_TYPE_WSGI2		2
 #define PYTHON_APP_TYPE_PUMP		3
 #define PYTHON_APP_TYPE_WSGI_LITE	4
+// served by the asgi plugin: the python plugin only loads the callable
+#define PYTHON_APP_TYPE_ASGI		5
 
 #if PY_MINOR_VERSION == 4 && PY_MAJOR_VERSION == 2
 #define Py_ssize_t ssize_t

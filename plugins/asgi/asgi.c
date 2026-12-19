@@ -1,0 +1,458 @@
+#include "asgi.h"
+
+/*
+
+	ASGI loop engine: plugin glue, the event loop, accepting and stopping.
+
+	--asgi module:callable loads the application and selects this engine.
+	Each open connection takes one core, so --async sets how many
+	connections a worker can hold (1024 when not given).
+
+*/
+
+struct uwsgi_asgi uasgi;
+
+#define ASGI_MAX_LISTENERS 64
+
+static struct asgi_listener {
+	struct uwsgi_socket *uwsgi_sock;
+	PyObject *cb;
+} asgi_listeners[ASGI_MAX_LISTENERS];
+static int asgi_listeners_cnt = 0;
+
+static void uwsgi_opt_asgi(char *opt, char *value, void *none) {
+	uasgi.app = value;
+	uwsgi.loop = "asgi";
+	if (uwsgi.async < 2) {
+		uwsgi.async = 1024;
+	}
+}
+
+static struct uwsgi_option asgi_options[] = {
+	{"asgi", required_argument, 0, "load an ASGI application (module:callable) and serve it with the asgi loop engine", uwsgi_opt_asgi, NULL, UWSGI_OPT_THREADS},
+	{"asgi-loop", required_argument, 0, "event loop of the asgi engine: auto (default, uvloop when it can be imported), uvloop or asyncio", uwsgi_opt_set_str, &uasgi.loop_name, 0},
+	{"asgi-keepalive", required_argument, 0, "seconds an idle HTTP keep-alive connection is kept open (default 5)", uwsgi_opt_set_int, &uasgi.keepalive_timeout, 0},
+	{"asgi-no-lifespan", no_argument, 0, "do not run the ASGI lifespan protocol", uwsgi_opt_true, &uasgi.no_lifespan, 0},
+	{"asgi-no-eager", no_argument, 0, "start each request task through the event loop instead of running it at once", uwsgi_opt_true, &uasgi.no_eager, 0},
+	{0, 0, 0, 0, 0, 0, 0},
+};
+
+void asgi_print_exception(const char *where) {
+	if (!PyErr_Occurred())
+		return;
+	// PyErr_Print() would end the process
+	if (PyErr_ExceptionMatches(PyExc_SystemExit)) {
+		PyErr_Clear();
+		uwsgi_log("[asgi] SystemExit raised in %s\n", where);
+		return;
+	}
+	uwsgi_log("[asgi] error in %s:\n", where);
+	PyErr_Print();
+}
+
+static void asgi_gil_get() {
+	pthread_setspecific(up.upt_gil_key, (void *) PyGILState_Ensure());
+}
+
+static void asgi_gil_release() {
+	PyGILState_Release((PyGILState_STATE) pthread_getspecific(up.upt_gil_key));
+}
+
+// uWSGI code that wants to wait for a socket must fail instead of blocking the loop
+static int asgi_wait_hook(int fd, int timeout) {
+	return -1;
+}
+
+static void asgi_loop_call(PyObject *method, PyObject *a, PyObject *b) {
+	PyObject *ret = PyObject_CallFunctionObjArgs(method, a, b, NULL);
+	if (!ret) {
+		asgi_print_exception("event loop call");
+		return;
+	}
+	Py_DECREF(ret);
+}
+
+static void asgi_listen(int enable) {
+	int i;
+	for (i = 0; i < asgi_listeners_cnt; i++) {
+		PyObject *fd = PyLong_FromLong(asgi_listeners[i].uwsgi_sock->fd);
+		if (!fd) {
+			PyErr_Clear();
+			continue;
+		}
+		if (enable) {
+			asgi_loop_call(uasgi.add_reader, fd, asgi_listeners[i].cb);
+		}
+		else {
+			asgi_loop_call(uasgi.remove_reader, fd, NULL);
+		}
+		Py_DECREF(fd);
+	}
+}
+
+void asgi_accept_resume() {
+	if (!uasgi.accept_paused)
+		return;
+	uasgi.accept_paused = 0;
+	asgi_listen(1);
+}
+
+void asgi_accept(struct uwsgi_socket *uwsgi_sock) {
+	int i;
+
+	// take what is waiting, but let the other events have their turn
+	for (i = 0; i < 64; i++) {
+		struct wsgi_request *wsgi_req = find_first_available_wsgi_req();
+		if (!wsgi_req) {
+			// every core holds a connection: leave the others in the backlog
+			uwsgi_async_queue_is_full(uwsgi_now());
+			uasgi.accept_paused = 1;
+			asgi_listen(0);
+			return;
+		}
+
+		uwsgi.wsgi_req = wsgi_req;
+		wsgi_req_setup(wsgi_req, wsgi_req->async_id, uwsgi_sock);
+		if (wsgi_req_simple_accept(wsgi_req, uwsgi_sock->fd)) {
+			uwsgi.async_queue_unused_ptr++;
+			uwsgi.async_queue_unused[uwsgi.async_queue_unused_ptr] = wsgi_req;
+			return;
+		}
+
+		asgi_conn_setup(&uasgi.conns[wsgi_req->async_id], wsgi_req);
+	}
+}
+
+static void asgi_sweep_schedule() {
+	PyObject *delay = PyLong_FromLong(1);
+	asgi_loop_call(uasgi.call_later, delay, uasgi.sweep_cb);
+	Py_XDECREF(delay);
+}
+
+// once a second: drop the connections that wait too long for a request
+void asgi_sweep() {
+	int i;
+	time_t now = uwsgi_now();
+
+	for (i = 0; i < uasgi.nconns; i++) {
+		struct asgi_conn *c = &uasgi.conns[i];
+		if (c->state == ASGI_HEAD && c->deadline && now > c->deadline) {
+			asgi_conn_drop(c);
+		}
+	}
+	asgi_sweep_schedule();
+}
+
+void asgi_check_stopped() {
+	if (uasgi.stopping && uasgi.busy <= 0) {
+		PyObject *ret = PyObject_CallMethod(uasgi.loop, "stop", NULL);
+		if (!ret) {
+			asgi_print_exception("loop.stop()");
+			return;
+		}
+		Py_DECREF(ret);
+	}
+}
+
+/*
+	Stop the worker: no new connections, the requests being served run to
+	their end, then the loop stops. Asked twice, it does not wait.
+*/
+void asgi_stop(int exit_code) {
+	int i;
+
+	if (uasgi.stopping) {
+		uasgi.busy = 0;
+		asgi_check_stopped();
+		return;
+	}
+
+	uasgi.stopping = 1;
+	uasgi.exit_code = exit_code;
+	uwsgi.workers[uwsgi.mywid].manage_next_request = 0;
+
+	if (!uasgi.accept_paused) {
+		asgi_listen(0);
+	}
+	if (uwsgi.workers[uwsgi.mywid].shutdown_sockets) {
+		uwsgi_shutdown_all_sockets();
+	}
+
+	for (i = 0; i < uasgi.nconns; i++) {
+		asgi_conn_drop(&uasgi.conns[i]);
+	}
+
+	asgi_check_stopped();
+}
+
+// max-requests and friends
+static void asgi_gbcw() {
+	if (!uasgi.stopping) {
+		uwsgi_log("...The work of process %d is done. Seeya!\n", getpid());
+	}
+	asgi_stop(UWSGI_RELOAD_CODE);
+}
+
+static void asgi_on_signal(int signum, int exit_code) {
+	PyObject *cb = asgi_callable_new(ASGI_CB_STOP, NULL);
+	if (!cb)
+		uwsgi_pyexit;
+	((struct asgi_callable *) cb)->arg = exit_code;
+	PyObject *ret = PyObject_CallMethod(uasgi.loop, "add_signal_handler", "iO", signum, cb);
+	if (!ret)
+		uwsgi_pyexit;
+	Py_DECREF(ret);
+	Py_DECREF(cb);
+}
+
+static void asgi_on_uwsgi_signal(int fd) {
+	PyObject *cb = asgi_callable_new(ASGI_CB_SIGNAL, NULL);
+	if (!cb)
+		uwsgi_pyexit;
+	((struct asgi_callable *) cb)->arg = fd;
+	PyObject *ret = PyObject_CallMethod(uasgi.loop, "add_reader", "iO", fd, cb);
+	if (!ret)
+		uwsgi_pyexit;
+	Py_DECREF(ret);
+	Py_DECREF(cb);
+}
+
+static PyObject *asgi_new_loop(PyObject *asyncio) {
+	PyObject *loop = NULL;
+	int want_uvloop = !uasgi.loop_name || !strcmp(uasgi.loop_name, "auto") || !strcmp(uasgi.loop_name, "uvloop");
+
+	if (uasgi.loop_name && !want_uvloop && strcmp(uasgi.loop_name, "asyncio")) {
+		uwsgi_log("[asgi] unknown event loop \"%s\"\n", uasgi.loop_name);
+		exit(1);
+	}
+
+	if (want_uvloop) {
+		PyObject *uvloop = PyImport_ImportModule("uvloop");
+		if (uvloop) {
+			loop = PyObject_CallMethod(uvloop, "new_event_loop", NULL);
+			if (!loop)
+				uwsgi_pyexit;
+			if (uwsgi.mywid == 1)
+				uwsgi_log("[asgi] using the uvloop event loop\n");
+		}
+		else if (uasgi.loop_name && !strcmp(uasgi.loop_name, "uvloop")) {
+			uwsgi_pyexit;
+		}
+		else {
+			PyErr_Clear();
+		}
+	}
+
+	if (!loop) {
+		loop = PyObject_CallMethod(asyncio, "new_event_loop", NULL);
+		if (!loop)
+			uwsgi_pyexit;
+		if (uwsgi.mywid == 1)
+			uwsgi_log("[asgi] using the asyncio event loop\n");
+	}
+
+	PyObject *ret = PyObject_CallMethod(asyncio, "set_event_loop", "O", loop);
+	if (!ret)
+		uwsgi_pyexit;
+	Py_DECREF(ret);
+	return loop;
+}
+
+static PyObject *asgi_attr(PyObject *ob, char *name) {
+	PyObject *attr = PyObject_GetAttrString(ob, name);
+	if (!attr)
+		uwsgi_pyexit;
+	return attr;
+}
+
+static PyObject *asgi_intern(char *value) {
+	PyObject *s = PyUnicode_InternFromString(value);
+	if (!s)
+		uwsgi_pyexit;
+	return s;
+}
+
+static void asgi_loop() {
+	int i;
+
+	if (!uasgi.app) {
+		uwsgi_log("the asgi loop engine requires an application (--asgi <module:callable>)\n");
+		exit(1);
+	}
+
+	// get the GIL: the loop holds it, and gives it up only while it waits for events
+	UWSGI_GET_GIL
+
+	up.gil_get = asgi_gil_get;
+	up.gil_release = asgi_gil_release;
+
+	uwsgi.wait_write_hook = asgi_wait_hook;
+	uwsgi.wait_read_hook = asgi_wait_hook;
+	uwsgi.gbcw_hook = asgi_gbcw;
+
+	if (uasgi.app_id < 0 || !uasgi.callable) {
+		uwsgi_log("[asgi] no application loaded\n");
+		exit(UWSGI_FAILED_APP_CODE);
+	}
+
+	if (uasgi.keepalive_timeout <= 0) {
+		uasgi.keepalive_timeout = 5;
+	}
+
+	if (asgi_types_init())
+		uwsgi_pyexit;
+
+	PyObject *asyncio = PyImport_ImportModule("asyncio");
+	if (!asyncio)
+		uwsgi_pyexit;
+
+	uasgi.loop = asgi_new_loop(asyncio);
+	uasgi.add_reader = asgi_attr(uasgi.loop, "add_reader");
+	uasgi.remove_reader = asgi_attr(uasgi.loop, "remove_reader");
+	uasgi.add_writer = asgi_attr(uasgi.loop, "add_writer");
+	uasgi.remove_writer = asgi_attr(uasgi.loop, "remove_writer");
+	uasgi.create_future = asgi_attr(uasgi.loop, "create_future");
+	uasgi.create_task = asgi_attr(uasgi.loop, "create_task");
+	uasgi.call_later = asgi_attr(uasgi.loop, "call_later");
+	uasgi.task_type = asgi_attr(asyncio, "Task");
+
+#if PY_VERSION_HEX >= 0x030c0000
+	// Task(coro, loop=loop, eager_start=True)
+	if (!uasgi.no_eager) {
+		uasgi.task_kwnames = Py_BuildValue("(ss)", "loop", "eager_start");
+		if (!uasgi.task_kwnames)
+			uwsgi_pyexit;
+	}
+#endif
+
+	uasgi.tasks = PySet_New(NULL);
+	uasgi.empty_bytes = PyBytes_FromStringAndSize("", 0);
+	uasgi.empty_str = PyUnicode_FromString("");
+	uasgi.asgi_info = Py_BuildValue("{s:s,s:s}", "version", "3.0", "spec_version", "2.3");
+	if (!uasgi.tasks || !uasgi.empty_bytes || !uasgi.empty_str || !uasgi.asgi_info)
+		uwsgi_pyexit;
+
+	uasgi.s_type = asgi_intern("type");
+	uasgi.s_asgi = asgi_intern("asgi");
+	uasgi.s_http_version = asgi_intern("http_version");
+	uasgi.s_method = asgi_intern("method");
+	uasgi.s_scheme = asgi_intern("scheme");
+	uasgi.s_path = asgi_intern("path");
+	uasgi.s_raw_path = asgi_intern("raw_path");
+	uasgi.s_query_string = asgi_intern("query_string");
+	uasgi.s_root_path = asgi_intern("root_path");
+	uasgi.s_headers = asgi_intern("headers");
+	uasgi.s_client = asgi_intern("client");
+	uasgi.s_server = asgi_intern("server");
+	uasgi.s_state = asgi_intern("state");
+	uasgi.s_status = asgi_intern("status");
+	uasgi.s_body = asgi_intern("body");
+	uasgi.s_more_body = asgi_intern("more_body");
+	uasgi.s_http = asgi_intern("http");
+	uasgi.s_https = asgi_intern("https");
+	uasgi.s_http_request = asgi_intern("http.request");
+	uasgi.s_http_disconnect = asgi_intern("http.disconnect");
+	uasgi.s_1_1 = asgi_intern("1.1");
+	uasgi.s_1_0 = asgi_intern("1.0");
+	uasgi.s_get = asgi_intern("GET");
+	uasgi.s_post = asgi_intern("POST");
+	uasgi.s_done = asgi_intern("done");
+	uasgi.s_cancelled = asgi_intern("cancelled");
+	uasgi.s_exception = asgi_intern("exception");
+	uasgi.s_set_result = asgi_intern("set_result");
+	uasgi.s_add_done_callback = asgi_intern("add_done_callback");
+
+	uasgi.nconns = uwsgi.async;
+	uasgi.conns = uwsgi_calloc(sizeof(struct asgi_conn) * uasgi.nconns);
+	for (i = 0; i < uasgi.nconns; i++) {
+		struct asgi_conn *c = &uasgi.conns[i];
+		c->id = i;
+		c->fd = -1;
+		c->read_cb = asgi_callable_new(ASGI_CB_READ, c);
+		c->write_cb = asgi_callable_new(ASGI_CB_WRITE, c);
+		if (!c->read_cb || !c->write_cb)
+			uwsgi_pyexit;
+	}
+
+	// the application starts before the first connection is taken
+	if (asgi_lifespan_startup()) {
+		asgi_print_exception("lifespan startup");
+		exit(UWSGI_FAILED_APP_CODE);
+	}
+
+	struct uwsgi_socket *uwsgi_sock = uwsgi.sockets;
+	while (uwsgi_sock) {
+		if (uwsgi_sock->fd > -1) {
+			if (uwsgi_sock->proto_write != uwsgi_proto_base_write) {
+				uwsgi_log("[asgi] the %s protocol of socket %s is not supported, skipping it\n", uwsgi_sock->proto_name ? uwsgi_sock->proto_name : "uwsgi", uwsgi_sock->name);
+			}
+			else if (asgi_listeners_cnt < ASGI_MAX_LISTENERS) {
+				PyObject *cb = asgi_callable_new(ASGI_CB_ACCEPT, NULL);
+				if (!cb)
+					uwsgi_pyexit;
+				((struct asgi_callable *) cb)->ptr = uwsgi_sock;
+				asgi_listeners[asgi_listeners_cnt].uwsgi_sock = uwsgi_sock;
+				asgi_listeners[asgi_listeners_cnt].cb = cb;
+				asgi_listeners_cnt++;
+			}
+		}
+		uwsgi_sock = uwsgi_sock->next;
+	}
+	asgi_listen(1);
+
+	if (uwsgi.signal_socket > -1) {
+		asgi_on_uwsgi_signal(uwsgi.signal_socket);
+		asgi_on_uwsgi_signal(uwsgi.my_signal_socket);
+	}
+
+	// the loop replaces the worker's signal handlers: requests in flight are not cut
+	asgi_on_signal(SIGHUP, UWSGI_RELOAD_CODE);
+	asgi_on_signal(SIGINT, UWSGI_END_CODE);
+	asgi_on_signal(SIGTERM, UWSGI_END_CODE);
+
+	uasgi.sweep_cb = asgi_callable_new(ASGI_CB_SWEEP, NULL);
+	if (!uasgi.sweep_cb)
+		uwsgi_pyexit;
+	asgi_sweep_schedule();
+
+	PyObject *ret = PyObject_CallMethod(uasgi.loop, "run_forever", NULL);
+	if (!ret) {
+		asgi_print_exception("event loop");
+	}
+	Py_XDECREF(ret);
+
+	asgi_lifespan_shutdown();
+
+	exit(uasgi.exit_code ? uasgi.exit_code : UWSGI_END_CODE);
+}
+
+static void asgi_init_apps() {
+	if (!uasgi.app)
+		return;
+
+	// same GIL dance as the python plugin's init_apps
+	if (uwsgi.mywid > 0 || up.call_uwsgi_fork_hooks) {
+		UWSGI_GET_GIL;
+	}
+
+	uasgi.app_id = init_uwsgi_app(LOADER_UWSGI, uasgi.app, uwsgi.wsgi_req, up.main_thread, PYTHON_APP_TYPE_ASGI);
+	if (uasgi.app_id >= 0) {
+		uasgi.callable = uwsgi_apps[uasgi.app_id].callable;
+	}
+
+	if (uwsgi.mywid > 0 || up.call_uwsgi_fork_hooks) {
+		UWSGI_RELEASE_GIL;
+	}
+}
+
+static void asgi_on_load() {
+	uasgi.app_id = -1;
+	uwsgi_register_loop((char *) "asgi", asgi_loop);
+}
+
+struct uwsgi_plugin asgi_plugin = {
+	.name = "asgi",
+	.options = asgi_options,
+	.on_load = asgi_on_load,
+	.init_apps = asgi_init_apps,
+};

@@ -3568,6 +3568,8 @@ void uwsgi_proto_uwsgi_setup(struct uwsgi_socket *);
 void uwsgi_proto_puwsgi_setup(struct uwsgi_socket *);
 void uwsgi_proto_raw_setup(struct uwsgi_socket *);
 void uwsgi_proto_http_setup(struct uwsgi_socket *);
+int uwsgi_proto_http_parser(struct wsgi_request *);
+int uwsgi_proto_http_parser_feed(struct wsgi_request *, ssize_t);
 void uwsgi_proto_http11_setup(struct uwsgi_socket *);
 #ifdef UWSGI_SSL
 void uwsgi_proto_https_setup(struct uwsgi_socket *);
@@ -4556,6 +4558,7 @@ int uwsgi_simple_wait_read_hook(int, int);
 int uwsgi_simple_wait_read2_hook(int, int, int, int *);
 int uwsgi_simple_wait_milliseconds_hook(int);
 int uwsgi_response_write_headers_do(struct wsgi_request *);
+int uwsgi_response_finalize_headers(struct wsgi_request *);
 char *uwsgi_request_body_read(struct wsgi_request *, ssize_t , ssize_t *);
 char *uwsgi_request_body_readline(struct wsgi_request *, ssize_t, ssize_t *);
 void uwsgi_request_body_seek(struct wsgi_request *, off_t);

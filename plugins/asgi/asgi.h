@@ -1,0 +1,261 @@
+#include "../python/uwsgi_python.h"
+
+/*
+
+	ASGI loop engine
+
+	The worker runs one asyncio event loop. Connections are accepted, parsed
+	and answered from loop callbacks, and the application is a coroutine
+	driven by an asyncio Task: no C stack is ever suspended, so no
+	greenlet/ugreen is involved.
+
+	A connection uses one uWSGI core (struct wsgi_request) for as long as it
+	is open; the requests of a keep-alive connection reuse that core.
+
+*/
+
+extern struct uwsgi_server uwsgi;
+extern struct uwsgi_python up;
+
+// connection states
+#define ASGI_FREE	0
+// waiting for (the rest of) a request head
+#define ASGI_HEAD	1
+// a request is being served
+#define ASGI_ACTIVE	2
+
+// what an asgi_callable does when called
+#define ASGI_CB_READ		0
+#define ASGI_CB_WRITE		1
+#define ASGI_CB_ACCEPT		2
+#define ASGI_CB_RECEIVE		3
+#define ASGI_CB_SEND		4
+#define ASGI_CB_TASK_DONE	5
+#define ASGI_CB_SWEEP		6
+#define ASGI_CB_STOP		7
+#define ASGI_CB_SIGNAL		8
+
+// send() waits for the socket once this much output is queued
+#define ASGI_OUT_HIGH	(64 * 1024)
+// the socket is not read while this much request body waits for receive()
+#define ASGI_IN_HIGH	(1024 * 1024)
+
+// request body framing
+#define ASGI_CHUNK_SIZE		0
+#define ASGI_CHUNK_EXT		1
+#define ASGI_CHUNK_DATA		2
+#define ASGI_CHUNK_DATA_END	3
+#define ASGI_CHUNK_TRAILER	4
+
+// a queue of bytes: the content is buf[pos..len)
+struct asgi_buf {
+	char *buf;
+	size_t pos;
+	size_t len;
+	size_t cap;
+};
+
+struct asgi_conn {
+	int id;
+	int fd;
+	struct wsgi_request *wsgi_req;
+	uint8_t state;
+	// identifies the current request: receive()/send() of older ones are stale
+	uint64_t gen;
+	// seconds: an idle or half-received head is dropped after it (0 = never)
+	time_t deadline;
+
+	// connection flags
+	unsigned int reading:1;
+	unsigned int writing:1;
+	unsigned int in_process:1;
+	unsigned int is_http:1;
+	// a request has started arriving (ASGI_HEAD)
+	unsigned int req_started:1;
+
+	// request flags (cleared for each request)
+	unsigned int http11:1;
+	unsigned int keepalive:1;
+	unsigned int expect_continue:1;
+	unsigned int body_chunked:1;
+	unsigned int body_complete:1;
+	unsigned int body_eof_delivered:1;
+	// the request body is malformed
+	unsigned int body_error:1;
+	unsigned int head_only:1;
+	unsigned int response_started:1;
+	unsigned int head_sent:1;
+	unsigned int response_complete:1;
+	unsigned int chunked_out:1;
+	unsigned int has_content_length:1;
+	unsigned int has_connection:1;
+	unsigned int has_date:1;
+	unsigned int no_body:1;
+	unsigned int disconnected:1;
+
+	// request body still to come (Content-Length framing)
+	uint64_t body_remaining;
+	// chunked request body decoder
+	uint8_t chunk_state;
+	uint8_t chunk_digits;
+	uint64_t chunk_remaining;
+
+	// decoded request body not yet taken by receive()
+	struct asgi_buf in;
+	// bytes read past the end of the current request
+	struct asgi_buf carry;
+	// response bytes the socket did not take yet
+	struct asgi_buf out;
+
+	// event loop callbacks bound to this connection (created once)
+	PyObject *read_cb;
+	PyObject *write_cb;
+	// futures a receive() and a send() call are waiting on
+	PyObject *recv_fut;
+	PyObject *drain_fut;
+	// ("host", port) of both ends, valid while the connection is open
+	PyObject *client;
+	PyObject *server;
+};
+
+struct asgi_callable {
+	PyObject_HEAD
+	vectorcallfunc vectorcall;
+	int kind;
+	struct asgi_conn *conn;
+	uint64_t gen;
+	void *ptr;
+	int arg;
+};
+
+struct uwsgi_asgi {
+	// options
+	char *app;
+	char *loop_name;
+	int keepalive_timeout;
+	int no_lifespan;
+	int no_eager;
+
+	int app_id;
+	PyObject *callable;
+
+	struct asgi_conn *conns;
+	int nconns;
+	// requests being served
+	int busy;
+	int accept_paused;
+	int stopping;
+	int exit_code;
+
+	PyObject *loop;
+	PyObject *add_reader;
+	PyObject *remove_reader;
+	PyObject *add_writer;
+	PyObject *remove_writer;
+	PyObject *create_future;
+	PyObject *create_task;
+	PyObject *call_later;
+	PyObject *task_type;
+	PyObject *task_kwnames;
+	// strong references to the running tasks
+	PyObject *tasks;
+	PyObject *lifespan;
+	PyObject *state;
+	PyObject *sweep_cb;
+
+	// the awaitable returned when there is nothing to wait for
+	PyObject *done;
+
+	PyObject *asgi_info;
+	PyObject *empty_bytes;
+	PyObject *empty_str;
+
+	// interned strings
+	PyObject *s_type;
+	PyObject *s_asgi;
+	PyObject *s_http_version;
+	PyObject *s_method;
+	PyObject *s_scheme;
+	PyObject *s_path;
+	PyObject *s_raw_path;
+	PyObject *s_query_string;
+	PyObject *s_root_path;
+	PyObject *s_headers;
+	PyObject *s_client;
+	PyObject *s_server;
+	PyObject *s_state;
+	PyObject *s_status;
+	PyObject *s_body;
+	PyObject *s_more_body;
+	PyObject *s_http;
+	PyObject *s_https;
+	PyObject *s_http_request;
+	PyObject *s_http_disconnect;
+	PyObject *s_1_1;
+	PyObject *s_1_0;
+	PyObject *s_get;
+	PyObject *s_post;
+	PyObject *s_done;
+	PyObject *s_cancelled;
+	PyObject *s_exception;
+	PyObject *s_set_result;
+	PyObject *s_add_done_callback;
+
+	time_t date_at;
+	char date[32];
+};
+
+extern struct uwsgi_asgi uasgi;
+
+// types.c
+int asgi_types_init(void);
+PyObject *asgi_callable_new(int, struct asgi_conn *);
+PyObject *asgi_ready_new(PyObject *);
+
+// conn.c
+void asgi_conn_setup(struct asgi_conn *, struct wsgi_request *);
+void asgi_conn_on_readable(struct asgi_conn *);
+void asgi_conn_on_writable(struct asgi_conn *);
+void asgi_conn_start_read(struct asgi_conn *);
+void asgi_conn_stop_read(struct asgi_conn *);
+int asgi_conn_writev(struct asgi_conn *, struct iovec *, int);
+void asgi_conn_drop(struct asgi_conn *);
+void asgi_conn_process(struct asgi_conn *);
+void asgi_request_finish(struct asgi_conn *, int);
+void asgi_future_resolve(PyObject **, PyObject *);
+int asgi_buf_append(struct asgi_buf *, const char *, size_t);
+int asgi_buf_prepend(struct asgi_buf *, const char *, size_t);
+void asgi_buf_reset(struct asgi_buf *);
+
+static inline size_t asgi_buf_len(struct asgi_buf *ab) {
+	return ab->len - ab->pos;
+}
+
+static inline void asgi_buf_consume(struct asgi_buf *ab, size_t n) {
+	ab->pos += n;
+	if (ab->pos == ab->len) {
+		ab->pos = 0;
+		ab->len = 0;
+	}
+}
+
+// http.c
+void asgi_http_dispatch(struct asgi_conn *);
+size_t asgi_http_body_feed(struct asgi_conn *, const char *, size_t);
+void asgi_http_input(struct asgi_conn *, const char *, size_t);
+PyObject *asgi_http_receive(struct asgi_conn *, uint64_t);
+PyObject *asgi_http_send(struct asgi_conn *, uint64_t, PyObject *);
+void asgi_http_task_finished(struct asgi_conn *, uint64_t, PyObject *);
+PyObject *asgi_http_disconnect_message(void);
+
+// lifespan.c
+int asgi_lifespan_startup(void);
+void asgi_lifespan_shutdown(void);
+
+// asgi.c
+void asgi_accept(struct uwsgi_socket *);
+void asgi_accept_resume(void);
+void asgi_sweep(void);
+void asgi_stop(int);
+void asgi_check_stopped(void);
+void asgi_print_exception(const char *);
