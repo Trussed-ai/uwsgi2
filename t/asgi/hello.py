@@ -13,6 +13,18 @@ async def app(scope, receive, send):
             elif message['type'] == 'lifespan.shutdown':
                 await send({'type': 'lifespan.shutdown.complete'})
                 return
+    if scope['type'] == 'websocket':
+        # echo
+        await receive()
+        await send({'type': 'websocket.accept'})
+        while True:
+            message = await receive()
+            if message['type'] == 'websocket.disconnect':
+                return
+            if message.get('text') is not None:
+                await send({'type': 'websocket.send', 'text': message['text']})
+            else:
+                await send({'type': 'websocket.send', 'bytes': message['bytes']})
     assert scope['type'] == 'http'
     if scope['path'] == '/stream':
         # a response without Content-Length, sent in 20 pieces
