@@ -191,9 +191,12 @@ class AsgiTest(unittest.TestCase):
         try:
             # the worker ran the lifespan shutdown before leaving
             assert os.path.exists(cls.shutdown_file), 'lifespan shutdown did not run:\n' + output[-3000:]
+            # and cancelled the task the application left running
+            assert os.path.exists(cls.shutdown_file + '.cancelled'), 'leftover task not cancelled:\n' + output[-3000:]
         finally:
-            if os.path.exists(cls.shutdown_file):
-                os.unlink(cls.shutdown_file)
+            for name in (cls.shutdown_file, cls.shutdown_file + '.cancelled'):
+                if os.path.exists(name):
+                    os.unlink(name)
 
     def tearDown(self):
         # whatever a test did, the worker must still answer
@@ -471,6 +474,16 @@ class AsgiTest(unittest.TestCase):
         self.assertLess(time.time() - started, 0.4)
         time.sleep(0.8)
         self.assertIn('background done, receive gave http.disconnect', json.loads(get('/events')[2]))
+
+    def test_application_io_runs_on_the_serving_loop(self):
+        view = json.loads(get('/loop')[2])
+        self.assertEqual(view['fetched'], 'Hello, world!')
+        self.assertEqual(view['in_thread'], 6)
+        wanted = os.environ.get('ASGI_TEST_LOOP')
+        if wanted == 'uvloop':
+            self.assertTrue(view['loop'].startswith('uvloop'), view['loop'])
+        elif wanted == 'asyncio':
+            self.assertTrue(view['loop'].startswith('asyncio'), view['loop'])
 
     def test_requests_run_concurrently(self):
         results = []

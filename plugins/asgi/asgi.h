@@ -166,6 +166,7 @@ struct uwsgi_asgi {
 	// strong references to the running tasks
 	PyObject *tasks;
 	PyObject *lifespan;
+	PyObject *close_loop;
 	PyObject *state;
 	PyObject *sweep_cb;
 
@@ -258,6 +259,7 @@ PyObject *asgi_http_disconnect_message(void);
 // lifespan.c
 int asgi_lifespan_startup(void);
 void asgi_lifespan_shutdown(void);
+void asgi_loop_close(void);
 
 // asgi.c
 void asgi_accept(struct uwsgi_socket *);

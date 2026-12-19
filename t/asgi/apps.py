@@ -6,6 +6,7 @@ import os
 from urllib.parse import parse_qs
 
 EVENTS = []
+TASKS = []
 
 
 async def respond(send, body, status=200, headers=()):
@@ -30,6 +31,15 @@ async def read_body(receive):
             return chunks
 
 
+async def forever(marker):
+    try:
+        await asyncio.sleep(3600)
+    except asyncio.CancelledError:
+        with open(marker + '.cancelled', 'w') as f:
+            f.write('cancelled')
+        raise
+
+
 async def lifespan(scope, receive, send):
     while True:
         message = await receive()
@@ -38,6 +48,9 @@ async def lifespan(scope, receive, send):
                 await send({'type': 'lifespan.startup.failed', 'message': 'told to fail'})
                 return
             scope['state']['started'] = 'yes'
+            if os.environ.get('ASGI_TEST_SHUTDOWN_FILE'):
+                # a task the application never ends: the worker cancels it when it stops
+                TASKS.append(asyncio.create_task(forever(os.environ['ASGI_TEST_SHUTDOWN_FILE'])))
             await send({'type': 'lifespan.startup.complete'})
         elif message['type'] == 'lifespan.shutdown':
             marker = os.environ.get('ASGI_TEST_SHUTDOWN_FILE')
@@ -125,6 +138,18 @@ async def app(scope, receive, send):
 
     elif path == '/events':
         await respond(send, json.dumps(EVENTS).encode())
+
+    elif path == '/loop':
+        # the application's own I/O runs on the loop that serves it
+        loop = asyncio.get_running_loop()
+        reader, writer = await asyncio.open_connection('127.0.0.1', scope['server'][1])
+        writer.write(b'GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n')
+        answer = await reader.read()
+        writer.close()
+        await writer.wait_closed()
+        in_thread = await loop.run_in_executor(None, sum, [1, 2, 3])
+        view = {'loop': type(loop).__module__, 'fetched': answer.decode().rsplit('\r\n', 1)[-1], 'in_thread': in_thread}
+        await respond(send, json.dumps(view).encode())
 
     elif path == '/twice':
         await send({'type': 'http.response.start', 'status': 200, 'headers': []})

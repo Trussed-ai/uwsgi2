@@ -6,12 +6,24 @@
 	from before the first request to after the last one.
 
 	It runs twice in a worker's life, so it is plain Python driven with
-	loop.run_until_complete().
+	loop.run_until_complete(). The same goes for what is left on the loop
+	when the worker stops.
 
 */
 
 static const char *asgi_lifespan_source =
 	"import asyncio\n"
+	"\n"
+	"\n"
+	"def close_loop(loop):\n"
+	"    # what asyncio.run() does when its main coroutine is over\n"
+	"    tasks = [task for task in asyncio.all_tasks(loop) if not task.done()]\n"
+	"    for task in tasks:\n"
+	"        task.cancel()\n"
+	"    if tasks:\n"
+	"        loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))\n"
+	"    loop.run_until_complete(loop.shutdown_asyncgens())\n"
+	"    loop.run_until_complete(loop.shutdown_default_executor())\n"
 	"\n"
 	"\n"
 	"class Lifespan:\n"
@@ -94,9 +106,6 @@ int asgi_lifespan_startup() {
 	if (!uasgi.state)
 		return -1;
 
-	if (uasgi.no_lifespan)
-		return 0;
-
 	PyObject *globals = PyDict_New();
 	if (!globals)
 		return -1;
@@ -107,6 +116,14 @@ int asgi_lifespan_startup() {
 		return -1;
 	}
 	Py_DECREF(ret);
+
+	uasgi.close_loop = PyDict_GetItemString(globals, "close_loop");
+	Py_XINCREF(uasgi.close_loop);
+
+	if (uasgi.no_lifespan) {
+		Py_DECREF(globals);
+		return 0;
+	}
 
 	PyObject *lifespan_class = PyDict_GetItemString(globals, "Lifespan");
 	uasgi.lifespan = lifespan_class ? PyObject_CallFunctionObjArgs(lifespan_class, uasgi.callable, uasgi.state, NULL) : NULL;
@@ -151,5 +168,17 @@ void asgi_lifespan_shutdown() {
 		uwsgi_log("[asgi] application shutdown %s\n", result);
 	}
 	PyErr_Clear();
+	Py_DECREF(ret);
+}
+
+// the worker is leaving: cancel the tasks that are left, close async generators and the executor
+void asgi_loop_close() {
+	if (!uasgi.close_loop)
+		return;
+	PyObject *ret = PyObject_CallFunctionObjArgs(uasgi.close_loop, uasgi.loop, NULL);
+	if (!ret) {
+		asgi_print_exception("event loop shutdown");
+		return;
+	}
 	Py_DECREF(ret);
 }

@@ -509,6 +509,7 @@ static void asgi_loop() {
 	Py_XDECREF(ret);
 
 	asgi_lifespan_shutdown();
+	asgi_loop_close();
 
 	exit(uasgi.exit_code ? uasgi.exit_code : UWSGI_END_CODE);
 }
