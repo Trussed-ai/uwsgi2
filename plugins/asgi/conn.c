@@ -221,6 +221,10 @@ static void asgi_conn_reset_request(struct asgi_conn *c) {
 	c->ws_code = 0;
 	c->ws_queued = 0;
 	c->ws_deadline = 0;
+	c->ws_in_msgs = 0;
+	c->ws_in_bytes = 0;
+	c->ws_out_msgs = 0;
+	c->ws_out_bytes = 0;
 	c->body_remaining = 0;
 	c->chunk_state = ASGI_CHUNK_SIZE;
 	c->chunk_digits = 0;

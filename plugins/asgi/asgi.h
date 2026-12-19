@@ -158,6 +158,11 @@ struct asgi_conn {
 	time_t ws_last_pong;
 	// CLOSING: when to stop waiting for the peer
 	time_t ws_deadline;
+	// messages and payload bytes, for the request log
+	uint64_t ws_in_msgs;
+	uint64_t ws_in_bytes;
+	uint64_t ws_out_msgs;
+	uint64_t ws_out_bytes;
 
 	// decoded request body not yet taken by receive()
 	struct asgi_buf in;
@@ -200,6 +205,7 @@ struct uwsgi_asgi {
 	char *forwarded_allow_ips;
 	int no_proxy_headers;
 	int no_write_batching;
+	int no_ws_open_log;
 	// X-Forwarded-For and X-Forwarded-Proto are honoured from someone
 	int proxy_headers;
 

@@ -37,6 +37,7 @@ static struct uwsgi_option asgi_options[] = {
 	{"asgi-forwarded-allow-ips", required_argument, 0, "proxies whose X-Forwarded-For and X-Forwarded-Proto are trusted: addresses and networks separated by commas, \"unix\" for clients of unix sockets, \"*\" for anyone (default: $FORWARDED_ALLOW_IPS, else 127.0.0.1,::1,unix)", uwsgi_opt_set_str, &uasgi.forwarded_allow_ips, 0},
 	{"asgi-no-proxy-headers", no_argument, 0, "ignore X-Forwarded-For and X-Forwarded-Proto", uwsgi_opt_true, &uasgi.no_proxy_headers, 0},
 	{"asgi-no-eager", no_argument, 0, "start each request task through the event loop instead of running it at once", uwsgi_opt_true, &uasgi.no_eager, 0},
+	{"asgi-no-ws-open-log", no_argument, 0, "do not log a line when a WebSocket is accepted (its request line is logged when it closes)", uwsgi_opt_true, &uasgi.no_ws_open_log, 0},
 	{"asgi-no-write-batching", no_argument, 0, "write every response chunk and websocket message at once, instead of batching what the application sends in one turn of the event loop", uwsgi_opt_true, &uasgi.no_write_batching, 0},
 	{0, 0, 0, 0, 0, 0, 0},
 };

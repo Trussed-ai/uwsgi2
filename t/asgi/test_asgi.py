@@ -1115,6 +1115,100 @@ def forwarded_websocket_client(xff):
     return payload['client']
 
 
+LOG_FORMAT = 'WSLOG %(uri) %(status) %(ws_event) %(ws_code) %(ws_in)/%(ws_in_bytes) %(ws_out)/%(ws_out_bytes) %(ws_protocol)'
+
+
+def wait_log(server, needle, timeout=3):
+    """The log lines of server that contain needle, once there is one."""
+    deadline = time.time() + timeout
+    while True:
+        lines = [line for line in server.output().splitlines() if needle in line]
+        if lines or time.time() > deadline:
+            return lines
+        time.sleep(0.05)
+
+
+class WebSocketLogTest(WebSocketTestCase):
+    """A websocket is logged when it opens and when it closes, with log variables."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = Server('--log-format', LOG_FORMAT)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+
+    def log(self, uri, event=None):
+        lines = wait_log(self.server, 'WSLOG %s ' % uri)
+        return [line.split(' ', 1)[1] for line in lines if event is None or ' %s ' % event in line]
+
+    def test_open_is_logged_at_accept(self):
+        ws = self.ws('/ws/echo?t=open')
+        self.assertEqual(self.log('/ws/echo?t=open'), ['/ws/echo?t=open 101 open - -/- -/- -'])
+        ws.close_frame(1000)
+        ws.recv_close()
+
+    def test_close_counts_messages_and_bytes(self):
+        ws = self.ws('/ws/echo?t=counts')
+        for text in ('ab', 'cde'):
+            ws.text(text)
+            self.assertEqual(ws.recv_frame(), (1, text.encode()))
+        ws.close_frame(4001, 'bye')
+        ws.recv_close()
+        self.assertEqual(self.log('/ws/echo?t=counts', 'close'), ['/ws/echo?t=counts 101 close 4001 2/5 2/5 -'])
+
+    def test_close_code_of_the_application(self):
+        ws = self.ws('/ws/close?code=4000')
+        self.assertEqual(ws.recv_frame(), (1, b'bye soon'))
+        self.assertEqual(ws.recv_close()[0], 4000)
+        ws.close_frame(4000)
+        self.assertEqual(self.log('/ws/close?code=4000', 'close'), ['/ws/close?code=4000 101 close 4000 0/0 1/8 -'])
+
+    def test_lost_connection_is_1006(self):
+        ws = self.ws('/ws/echo?t=lost')
+        ws.text('x')
+        ws.recv_frame()
+        ws.close()
+        self.assertEqual(self.log('/ws/echo?t=lost', 'close'), ['/ws/echo?t=lost 101 close 1006 1/1 1/1 -'])
+
+    def test_subprotocol(self):
+        ws = self.ws('/ws/subprotocol?t=proto', headers='Sec-WebSocket-Protocol: chat, realtime\r\n')
+        ws.close_frame(1000)
+        ws.recv_close()
+        lines = self.log('/ws/subprotocol?t=proto', 'close')
+        self.assertEqual(lines, ['/ws/subprotocol?t=proto 101 close 1000 0/0 0/0 realtime'])
+        self.assertEqual(self.log('/ws/subprotocol?t=proto', 'open'), ['/ws/subprotocol?t=proto 101 open - -/- -/- realtime'])
+
+    def test_refused_handshake_is_an_http_request(self):
+        ws = WebSocket('/ws/deny')
+        self.addCleanup(ws.close)
+        self.assertEqual(ws.status, 401)
+        self.assertEqual(self.log('/ws/deny'), ['/ws/deny 401 - - -/- -/- -'])
+
+
+class WebSocketDefaultLogTest(WebSocketTestCase):
+    def test_default_format(self):
+        server = Server()
+        self.addCleanup(server.stop)
+        ws = self.ws('/ws/subprotocol?t=default', headers='Sec-WebSocket-Protocol: chat, realtime\r\n')
+        opened = wait_log(server, 'GET /ws/subprotocol?t=default => WebSocket opened (HTTP/1.1 101) subprotocol realtime')
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(wait_log(server, 'GET /ws/subprotocol?t=default => generated', timeout=0.3), [])
+        ws.close_frame(1000)
+        ws.recv_close()
+        self.assertEqual(len(wait_log(server, 'GET /ws/subprotocol?t=default => generated')), 1)
+
+    def test_no_open_line(self):
+        server = Server('--asgi-no-ws-open-log')
+        self.addCleanup(server.stop)
+        ws = self.ws('/ws/echo?t=quiet')
+        ws.close_frame(1000)
+        ws.recv_close()
+        self.assertEqual(len(wait_log(server, 'GET /ws/echo?t=quiet => generated')), 1)
+        self.assertEqual(wait_log(server, 'WebSocket opened', timeout=0.3), [])
+
+
 class AsgiLifecycleTest(WebSocketTestCase):
     def test_idle_keepalive_connection_is_closed(self):
         server = Server('--asgi-keepalive', '1')

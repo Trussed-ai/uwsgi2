@@ -113,6 +113,73 @@ int asgi_ws_scope(struct asgi_conn *c, PyObject *scope) {
 	return ret;
 }
 
+/*
+	Logging. The request line of a websocket is logged when the connection
+	ends (uwsgi_close_request), with its whole duration and every byte sent.
+	A line for the opening is logged when the handshake is accepted. Both
+	carry log variables for --log-format:
+
+		ws_event      open or close
+		ws_protocol   the subprotocol chosen by the application
+		ws_code       the close code (1006: the connection was lost)
+		ws_in         messages received, ws_in_bytes their payload bytes
+		ws_out        messages sent, ws_out_bytes their payload bytes
+*/
+static void asgi_ws_logvar(struct wsgi_request *wsgi_req, char *key, char *val, size_t len) {
+	uwsgi_logvar_add(wsgi_req, key, strlen(key), val, UMIN(len, 255));
+}
+
+static void asgi_ws_logvar_num(struct wsgi_request *wsgi_req, char *key, unsigned long long n) {
+	char buf[24];
+	int len = snprintf(buf, sizeof(buf), "%llu", n);
+	asgi_ws_logvar(wsgi_req, key, buf, len);
+}
+
+static void asgi_ws_log_open(struct asgi_conn *c) {
+	struct wsgi_request *wsgi_req = c->wsgi_req;
+
+	if (uasgi.no_ws_open_log || !uwsgi.logging_options.enabled || wsgi_req->do_not_log)
+		return;
+
+	asgi_ws_logvar(wsgi_req, "ws_event", "open", 4);
+
+	// --log-format, or a request logger of a plugin: the same format
+	if (uwsgi.logit != uwsgi_logit_simple) {
+		wsgi_req->end_of_request = uwsgi_micros();
+		uwsgi.logit(wsgi_req);
+		return;
+	}
+
+	// the style of uWSGI's own request line
+	char when[26];
+	char line[4096];
+	ctime_r((const time_t *) &wsgi_req->start_of_request_in_sec, when);
+	struct uwsgi_logvar *protocol = uwsgi_logvar_get(wsgi_req, "ws_protocol", 11);
+	char *remote_user = wsgi_req->remote_user ? wsgi_req->remote_user : "";
+	int len = snprintf(line, sizeof(line), "[pid: %d|app: %d|req: -/%llu] %.*s (%.*s) {%d vars in %d bytes} [%.24s] %.*s %.*s => WebSocket opened (%.*s %d)%s%.*s\n", (int) uwsgi.mypid, wsgi_req->app_id, (unsigned long long) uwsgi.workers[0].requests, wsgi_req->remote_addr_len, wsgi_req->remote_addr, wsgi_req->remote_user_len,
+		remote_user, wsgi_req->var_cnt, wsgi_req->uh->pktsize, when, wsgi_req->method_len, wsgi_req->method, wsgi_req->uri_len, wsgi_req->uri, wsgi_req->protocol_len, wsgi_req->protocol, wsgi_req->status, protocol ? " subprotocol " : "", protocol ? protocol->vallen : 0, protocol ? protocol->val : "");
+	if (len < 0)
+		return;
+	if ((size_t) len >= sizeof(line)) {
+		len = sizeof(line) - 1;
+		line[len - 1] = '\n';
+	}
+	// like uWSGI's request logger: errors are not checked
+	if (write(uwsgi.req_log_fd, line, len) < 0) {
+	}
+}
+
+// the end of an accepted websocket, for its request line
+static void asgi_ws_log_close(struct asgi_conn *c) {
+	struct wsgi_request *wsgi_req = c->wsgi_req;
+	asgi_ws_logvar(wsgi_req, "ws_event", "close", 5);
+	asgi_ws_logvar_num(wsgi_req, "ws_code", c->ws_code);
+	asgi_ws_logvar_num(wsgi_req, "ws_in", c->ws_in_msgs);
+	asgi_ws_logvar_num(wsgi_req, "ws_in_bytes", c->ws_in_bytes);
+	asgi_ws_logvar_num(wsgi_req, "ws_out", c->ws_out_msgs);
+	asgi_ws_logvar_num(wsgi_req, "ws_out_bytes", c->ws_out_bytes);
+}
+
 // the request has been recognized as a websocket handshake: prepare the connection for it
 void asgi_ws_begin(struct asgi_conn *c, PyObject *receive) {
 	c->ws_state = ASGI_WS_CONNECTING;
@@ -224,6 +291,8 @@ void asgi_ws_input(struct asgi_conn *c, const char *data, size_t len) {
 					Py_CLEAR(message);
 				}
 				Py_XDECREF(payload);
+				c->ws_in_msgs++;
+				c->ws_in_bytes += ev.len;
 				asgi_ws_push(c, message, ev.len);
 			}
 			break;
@@ -371,6 +440,9 @@ static PyObject *asgi_ws_accept(struct asgi_conn *c, PyObject *message) {
 			PyErr_SetString(PyExc_RuntimeError, "unable to add the WebSocket subprotocol");
 			return NULL;
 		}
+		if (len > 0) {
+			asgi_ws_logvar(wsgi_req, "ws_protocol", (char *) name, len);
+		}
 	}
 
 	PyObject *headers = PyDict_GetItemWithError(message, uasgi.s_headers);
@@ -406,6 +478,7 @@ static PyObject *asgi_ws_accept(struct asgi_conn *c, PyObject *message) {
 	c->ws_state = ASGI_WS_OPEN;
 	c->ws_last_ping = uwsgi_now();
 	c->ws_last_pong = c->ws_last_ping;
+	asgi_ws_log_open(c);
 
 	if (uasgi.stopping) {
 		asgi_ws_going_away(c);
@@ -450,6 +523,8 @@ static PyObject *asgi_ws_send_message(struct asgi_conn *c, PyObject *message) {
 	}
 
 	if (opcode) {
+		c->ws_out_msgs++;
+		c->ws_out_bytes += len;
 		int lost = asgi_ws_frame(c, opcode, data, len, 1);
 		if (held)
 			PyBuffer_Release(&view);
@@ -580,6 +655,11 @@ PyObject *asgi_ws_send(struct asgi_conn *c, uint64_t gen, PyObject *message) {
 */
 void asgi_ws_finish(struct asgi_conn *c) {
 	struct asgi_callable *receive = (struct asgi_callable *) c->ws_receive;
+
+	// a refused handshake is an ordinary HTTP request in the log
+	if (c->ws_state == ASGI_WS_OPEN || c->ws_state == ASGI_WS_CLOSING) {
+		asgi_ws_log_close(c);
+	}
 
 	if (!c->ws_disconnect_queued) {
 		asgi_ws_push(c, asgi_ws_disconnect_message(c->ws_code, c->ws_reason), 0);
