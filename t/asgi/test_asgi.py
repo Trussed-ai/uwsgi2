@@ -404,9 +404,19 @@ class AsgiTest(unittest.TestCase):
         self.assertEqual(client.get('/')[2], b'Hello, world!')
 
     def test_bad_chunked_body_closes(self):
+        # sent with the head: refused before the application runs
         client = Client()
         self.addCleanup(client.close)
         client.send(b'POST /echo HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n')
+        status, headers, _ = client.read_response()
+        self.assertEqual((status, headers['connection']), (400, ['close']))
+        self.assertTrue(client.closed_by_server())
+        # after the head: the request is ended
+        client = Client()
+        self.addCleanup(client.close)
+        client.send(b'POST /echo HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n')
+        time.sleep(0.1)
+        client.send(b'5\r\nhello\r\nzz\r\n')
         self.assertTrue(client.closed_by_server())
 
     def test_expect_continue(self):
@@ -690,6 +700,169 @@ class WebSocketTestCase(unittest.TestCase):
                 return
             time.sleep(0.05)
         self.fail('%r not in %r' % (event, self.events()))
+
+
+def raw_exchange(data, timeout=3):
+    """Send raw bytes on a new connection: the status of the answer (None if there is none) and whether the server closed."""
+    client = Client(timeout=timeout)
+    try:
+        client.send(data)
+        try:
+            _, status, headers = client.read_head()
+        except (EOFError, ConnectionError):
+            return None, True
+        return status, client.closed_by_server()
+    finally:
+        client.close()
+
+
+class RequestParsingTest(unittest.TestCase):
+    """HTTP sockets parse requests with llhttp, and refuse what RFC 9110/9112 does not allow."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = Server('--buffer-size', '8192')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+
+    def tearDown(self):
+        status, _, body = get('/')
+        self.assertEqual((status, body), (200, b'Hello, world!'))
+
+    REFUSED = [
+        # request smuggling: the body's framing must be unambiguous
+        ('CL and TE', b'POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n', 400),
+        ('two CL', b'POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!', 400),
+        ('same CL twice', b'POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello', 400),
+        ('CL list', b'POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\nhello', 400),
+        ('CL -1', b'POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n', 400),
+        ('CL +5', b'POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +5\r\n\r\nhello', 400),
+        ('CL hex', b'POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0x5\r\n\r\nhello', 400),
+        ('TE identity', b'POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity\r\n\r\n', 400),
+        ('TE chunked twice', b'POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n', 400),
+        ('TE empty', b'POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \r\n\r\n', 400),
+        ('TE unknown coding', b'POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n', 501),
+        ('TE in HTTP/1.0', b'POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n', 400),
+        ('chunk size with SP', b'POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n 5\r\nhello\r\n0\r\n\r\n', 400),
+        # field syntax
+        ('obs-fold', b'GET / HTTP/1.1\r\nHost: a\r\nX-A: b\r\n c\r\n\r\n', 400),
+        ('SP before colon', b'GET / HTTP/1.1\r\nHost : a\r\n\r\n', 400),
+        ('NUL in a value', b'GET / HTTP/1.1\r\nHost: a\r\nX-A: b\x00c\r\n\r\n', 400),
+        ('CR in a value', b'GET / HTTP/1.1\r\nHost: a\r\nX-A: b\rc\r\n\r\n', 400),
+        ('bare LF', b'GET / HTTP/1.1\nHost: a\n\n', 400),
+        ('SP before the first header', b'GET / HTTP/1.1\r\n Host: a\r\n\r\n', 400),
+        # the request line
+        ('unknown method', b'FOO / HTTP/1.1\r\nHost: a\r\n\r\n', 400),
+        ('HTTP/2.0', b'GET / HTTP/2.0\r\nHost: a\r\n\r\n', 505),
+        ('HTTP/1.2', b'GET / HTTP/1.2\r\nHost: a\r\n\r\n', 505),
+        ('HTTP/2 preface', b'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n', 505),
+        ('CONNECT', b'CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n', 501),
+        ('* without OPTIONS', b'GET * HTTP/1.1\r\nHost: a\r\n\r\n', 400),
+        # Host
+        ('no Host', b'GET / HTTP/1.1\r\n\r\n', 400),
+        ('two Hosts', b'GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n', 400),
+        ('Host with a path', b'GET / HTTP/1.1\r\nHost: a/b\r\n\r\n', 400),
+        ('Host with userinfo', b'GET / HTTP/1.1\r\nHost: u@a\r\n\r\n', 400),
+        # sizes
+        ('too many headers', b'GET / HTTP/1.1\r\nHost: a\r\n' + b''.join(b'X-H%d: v\r\n' % i for i in range(200)) + b'\r\n', 431),
+        ('head too large', b'GET / HTTP/1.1\r\nHost: a\r\nX-Big: ' + b'v' * 9000 + b'\r\n\r\n', 431),
+    ]
+
+    def test_refused(self):
+        for name, request, expected in self.REFUSED:
+            with self.subTest(name):
+                self.assertEqual(raw_exchange(request), (expected, True))
+
+    def test_refused_requests_are_logged(self):
+        raw_exchange(b'POST /smuggle HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n')
+        line = wait_log(self.server, 'POST /smuggle')[-1]
+        self.assertIn('(HTTP/1.1 400)', line)
+        self.assertIn('127.0.0.1', line)
+
+    def test_accepted(self):
+        for name, request in [
+            ('TE Chunked (case)', b'POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: Chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n'),
+            ('HTTP/1.0 without Host', b'GET / HTTP/1.0\r\n\r\n'),
+            ('empty Host', b'GET / HTTP/1.1\r\nHost:\r\n\r\n'),
+            ('Host with a port', b'GET / HTTP/1.1\r\nHost: a:8080\r\n\r\n'),
+            ('IPv6 Host', b'GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n'),
+            ('non-ASCII value', b'GET / HTTP/1.1\r\nHost: a\r\nX-Name: caf\xc3\xa9\r\n\r\n'),
+            ('chunk extension and trailer', b'POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2;x=y\r\nok\r\n0\r\nX-T: 1\r\n\r\n'),
+        ]:
+            with self.subTest(name):
+                status, closed = raw_exchange(request)
+                self.assertEqual(status, 200)
+
+    def test_options_asterisk(self):
+        status, _ = raw_exchange(b'OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n')
+        self.assertNotIn(status, (None, 400))
+
+    def test_absolute_form(self):
+        client = Client()
+        self.addCleanup(client.close)
+        client.send(b'GET http://test/scope?a=1 HTTP/1.1\r\nHost: test\r\n\r\n')
+        status, _, body = client.read_response()
+        scope = json.loads(body)
+        self.assertEqual((scope['path'], scope['raw_path'], scope['query_string']), ('/scope', '/scope', 'a=1'))
+
+    def test_headers_as_sent(self):
+        # the names as they came (lowercased), repeated headers apart, - and _ not mixed up
+        client = Client()
+        self.addCleanup(client.close)
+        status, _, body = client.get('/scope', 'X-Rep: 1\r\nX-Rep: 2\r\nX_Under: u\r\nX-Under: d\r\nX-Trail: v  \r\n')
+        headers = json.loads(body)['headers']
+        self.assertEqual([h for h in headers if h[0].startswith('x')], [['x-rep', '1'], ['x-rep', '2'], ['x_under', 'u'], ['x-under', 'd'], ['x-trail', 'v']])
+
+    def test_body_split_everywhere(self):
+        # a chunked body (extension, trailer) one byte per write, then a pipelined request
+        client = Client()
+        self.addCleanup(client.close)
+        data = b'POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5;e=1\r\nhello\r\n6\r\n world\r\n0\r\nX-T: 1\r\n\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n'
+        for i in range(len(data)):
+            client.send(data[i : i + 1])
+        self.assertEqual(client.read_response()[:3:2], (200, b'hello world'))
+        self.assertEqual(client.read_response()[2], b'Hello, world!')
+
+    def test_pipelined_bodies(self):
+        client = Client()
+        self.addCleanup(client.close)
+        client.send(
+            b'POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc'
+            b'POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nde\r\n0\r\n\r\n'
+            b'GET / HTTP/1.1\r\nHost: a\r\n\r\n'
+        )
+        self.assertEqual(client.read_response()[2], b'abc')
+        self.assertEqual(client.read_response()[2], b'de')
+        self.assertEqual(client.read_response()[2], b'Hello, world!')
+
+
+class ProxyProtocolTest(unittest.TestCase):
+    """--enable-proxy-protocol: a PROXY v1 line before the first request of a connection."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = Server('--enable-proxy-protocol', '--log-format', 'PP %(addr) %(uri)')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+
+    def test_proxy_line(self):
+        client = Client()
+        self.addCleanup(client.close)
+        client.send(b'PROXY TCP4 203.0.113.9 10.0.0.1 5555 8080\r\nGET /scope HTTP/1.1\r\nHost: a\r\n\r\n')
+        scope = json.loads(client.read_response()[2])
+        self.assertEqual(scope['client'], ['203.0.113.9', 5555])
+        # it stands for the whole connection
+        scope = json.loads(client.get('/scope')[2])
+        self.assertEqual(scope['client'], ['203.0.113.9', 5555])
+        self.assertTrue(wait_log(self.server, 'PP 203.0.113.9 /scope'))
+
+    def test_without_proxy_line(self):
+        status, _, body = get('/')
+        self.assertEqual((status, body), (200, b'Hello, world!'))
 
 
 class AsgiWebSocketTest(WebSocketTestCase):

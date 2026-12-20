@@ -81,6 +81,30 @@ default 1024), `--websockets-ping-freq` (seconds, default 30) and
 
 ## HTTP
 
+- **Requests on HTTP sockets are parsed by llhttp,** the parser of Node.js
+  and of uvicorn (through httptools), strictly: a request whose framing or
+  syntax RFC 9110 and RFC 9112 do not allow is answered with an error, its
+  connection is closed, it is logged, and the application never sees it:
+
+  | Status | Requests |
+  |---|---|
+  | 400 | `Content-Length` with `Transfer-Encoding`; a malformed, repeated or listed `Content-Length`; a transfer coding list that does not end with one `chunked`, or any on HTTP/1.0; obs-fold, a space before a colon, NUL, CR or LF in a value, bare LF line ends; a missing (HTTP/1.1), repeated or malformed `Host`; a method llhttp does not know; `*` with a method other than `OPTIONS`; a malformed chunked body |
+  | 431 | a head bigger than `--buffer-size`, or more distinct header names than `--max-vars` leaves room for (about 112 by default) |
+  | 501 | a transfer coding other than `chunked`; `CONNECT` |
+  | 505 | an HTTP version other than 1.0 and 1.1, the HTTP/2 preface |
+
+  A body that turns out malformed after the application has started ends
+  the request and closes the connection.
+- **Headers in the scope** are as the client sent them: names lowercased,
+  values without surrounding whitespace, repeated headers as separate
+  entries, `x-foo` and `x_foo` different. uWSGI's request vars
+  (`--log-format`, `uwsgi.*` functions) still follow CGI. A chunked body's
+  trailer fields are not passed on.
+- **The target** can be absolute (`GET http://host/path`): the scope gets
+  its path and query.
+- **`--enable-proxy-protocol`**: a PROXY v1 line before the first request of
+  a connection gives the scope's `client` and `server` for all its
+  requests, and the trust of `X-Forwarded-For` is decided for that client.
 - A response without `Content-Length` is sent chunked (HTTP/1.1), or ends
   with the connection (HTTP/1.0). `Date` and, when needed, `Connection` are
   added.

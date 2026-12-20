@@ -271,9 +271,18 @@ static void asgi_conn_reset_request(struct asgi_conn *c) {
 	c->ws_out_msgs = 0;
 	c->ws_out_bytes = 0;
 	c->body_remaining = 0;
-	c->chunk_state = ASGI_CHUNK_SIZE;
-	c->chunk_digits = 0;
-	c->chunk_remaining = 0;
+	// the next request head
+	if (c->is_http)
+		llhttp_reset(&c->parser);
+	c->head_parsed = 0;
+	c->method = 0;
+	c->method_len = 0;
+	c->url = 0;
+	c->url_len = 0;
+	c->nhdrs = 0;
+	c->hdr_state = 0;
+	c->head_done = 0;
+	c->head_status = 0;
 	asgi_buf_reset(&c->in);
 	asgi_buf_reset(&c->out);
 	c->batched = 0;
@@ -291,6 +300,8 @@ void asgi_conn_setup(struct asgi_conn *c, struct wsgi_request *wsgi_req) {
 	c->in_process = 0;
 	c->is_http = wsgi_req->socket->proto == uwsgi_proto_http_parser;
 	c->client_trusted = -1;
+	if (c->is_http)
+		asgi_http_conn_setup(c);
 	asgi_conn_reset_request(c);
 	asgi_buf_reset(&c->carry);
 	c->deadline = uwsgi_now() + uwsgi.socket_timeout;
@@ -452,16 +463,12 @@ void asgi_conn_process(struct asgi_conn *c) {
 			wsgi_req->proto_parser_buf = uwsgi_malloc(uwsgi.buffer_size);
 		}
 		size_t room = uwsgi.buffer_size - wsgi_req->proto_parser_pos;
-		if (!room) {
-			uwsgi_log("invalid HTTP request size (max %u)...skip\n", uwsgi.buffer_size);
-			asgi_conn_drop(c);
-			break;
-		}
 		size_t n = UMIN(room, asgi_buf_len(&c->carry));
 		memcpy(wsgi_req->proto_parser_buf + wsgi_req->proto_parser_pos, c->carry.buf + c->carry.pos, n);
 		asgi_buf_consume(&c->carry, n);
 
-		int ret = uwsgi_proto_http_parser_feed(wsgi_req, n);
+		// a full buffer without a complete head is refused (431) by the parser
+		int ret = asgi_http_head_feed(c, n);
 		if (ret == UWSGI_AGAIN)
 			continue;
 		if (ret != UWSGI_OK) {
@@ -482,8 +489,22 @@ static void asgi_conn_head_readable(struct asgi_conn *c) {
 		asgi_request_begin(c);
 	}
 
-	// the protocol parser does its own read()
-	int ret = wsgi_req->socket->proto(wsgi_req);
+	int ret;
+	if (c->is_http) {
+		// llhttp: the head is read into proto_parser_buf, where its parts stay
+		if (!wsgi_req->proto_parser_buf) {
+			wsgi_req->proto_parser_buf = uwsgi_malloc(uwsgi.buffer_size);
+		}
+		ssize_t len = read(c->fd, wsgi_req->proto_parser_buf + wsgi_req->proto_parser_pos, uwsgi.buffer_size - wsgi_req->proto_parser_pos);
+		if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+			return;
+		}
+		ret = len > 0 ? asgi_http_head_feed(c, len) : -1;
+	}
+	else {
+		// the protocol parser does its own read()
+		ret = wsgi_req->socket->proto(wsgi_req);
+	}
 	if (ret == UWSGI_AGAIN) {
 		return;
 	}
@@ -515,7 +536,8 @@ static void asgi_conn_active_readable(struct asgi_conn *c) {
 		}
 		want = UMIN(want, uwsgi.buffer_size - held);
 	}
-	else if (!c->body_chunked) {
+	else if (!c->is_http) {
+		// uwsgi sockets: no more than the body (HTTP sockets: llhttp stops at its end, the rest is kept)
 		want = UMIN(want, c->body_remaining);
 	}
 

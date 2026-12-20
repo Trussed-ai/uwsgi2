@@ -110,14 +110,32 @@ plane, which serves its own frontend from FastAPI, is the reason for
 
 ### Requests
 
-- **Parsing is uWSGI's.** The engine reads the socket itself and feeds the
-  bytes to uWSGI's HTTP parser (`uwsgi_proto_http_parser_feed()`, a core
-  addition), or lets the uwsgi-protocol parser read them. Then
-  `uwsgi_parse_vars()` fills the request as for any uWSGI request, so the
-  request log, accounting, `max-requests` and static files keep working.
-- **The scope is built from uWSGI's CGI-style variables.** So a header's
-  `-` and `_` cannot be told apart, repeated headers arrive joined with
-  `, `, and the request head is limited by `--buffer-size`.
+- **HTTP sockets are parsed by llhttp,** Node.js's HTTP/1.x parser (the C
+  that llparse generates, vendored as released in `plugins/asgi/llhttp/`).
+  It parses the whole request stream: the head, then the body (chunked or
+  not), and pauses at the end of each request. The engine reads a head into
+  `wsgi_req->proto_parser_buf` (at most `--buffer-size`), so its parts stay
+  where they arrived and llhttp's callbacks only note their offsets.
+- **What llhttp leaves to the server** is checked by the engine once the
+  head is complete: only HTTP/1.0 and 1.1, exactly one valid `Host` on
+  HTTP/1.1, no transfer coding but `chunked` and none on HTTP/1.0, no
+  `CONNECT`, `*` only for `OPTIONS`, at most about 112 distinct header names
+  (`--max-vars`). A request llhttp or these checks refuse is answered with
+  400, 431, 501 or 505, the connection is closed, and the request is logged;
+  the application never sees it.
+- **uWSGI's request vars are built by the engine** from the same offsets,
+  as uWSGI's HTTP parser builds them (`proto/http.c` `http_parse()`), then
+  `uwsgi_parse_vars()` fills the request as for any uWSGI request: the
+  request log, accounting, `max-requests`, static files and the `uwsgi.*`
+  functions keep working. `--enable-proxy-protocol` is handled by the engine
+  (a PROXY v1 line before the first request of a connection).
+- **The scope's headers come from the head itself:** names lowercased, values
+  as sent, repeated headers apart, `-` and `_` different, like uvicorn. The
+  request vars still follow CGI: there, repeated headers are joined with
+  `, ` and `-` and `_` are the same.
+- **uwsgi-protocol sockets** (`--socket`, nginx's `uwsgi_pass`) keep uWSGI's
+  parser: the front end has parsed the request, and the scope is built from
+  its vars.
 - **The application runs at once.** The request's task is started eagerly
   (Python 3.12 or newer; `--asgi-no-eager` turns it off), so a request that
   never really waits is read, run and answered inside one loop callback.
@@ -213,6 +231,12 @@ Break one of these and something fails far from the change.
   of a request.
 - **Stale callables do nothing.** Check `gen` and the state before acting on
   a connection from a callable or a future's callback.
+- **Head offsets are valid only for the head.** llhttp's head callbacks
+  (method, URL, header names and values) record offsets in
+  `proto_parser_buf`; they ignore everything after the head (a chunked
+  body's trailer fields come in other buffers). The buffer is freed when the
+  request ends, before the request log is written: what the log of a
+  refused request shows is copied into the vars buffer first.
 - **SIGPIPE is ignored** in the worker, as asyncio expects: uWSGI's own
   handler would call `current_wsgi_req()` from a signal handler, which must
   not run Python code.
@@ -224,7 +248,8 @@ Break one of these and something fails far from the change.
 ## Changes outside the plugin
 
 - `proto/http.c`: `uwsgi_proto_http_parser_feed()`, to parse bytes the
-  parser did not read itself.
+  parser did not read itself (the engine used it before llhttp; uWSGI's own
+  parser still runs through it).
 - `core/writer.c`: `uwsgi_response_finalize_headers()`, to complete the
   response headers without writing them.
 - `core/websockets.c`: the codec, and the blocking API rebuilt on it.
@@ -298,6 +323,21 @@ In order. The commit messages of the `asgi` branch have the details.
 13. **The serving phase got a main task** when a benchmark of Starlette's
     `StaticFiles` showed the anyio thread pool churning (see
     [One loop per worker](#one-loop-per-worker)).
+14. **llhttp replaced uWSGI's HTTP parser on HTTP sockets.** Http11Probe
+    showed uWSGI's parser accepting request-smuggling vectors (Content-Length
+    with Transfer-Encoding, conflicting or malformed lengths, unknown
+    codings, obs-fold) that uvicorn refuses. Two fixes were weighed: a strict
+    check of the head before uWSGI's parser (about 300 lines, about 1 ns a
+    byte), or llhttp. llhttp was chosen: it is the parser uvicorn uses
+    (through httptools), maintained for Node.js, it decodes chunked bodies
+    (the engine's own decoder went away), and it gives the exact header
+    names and values uWSGI's CGI-style vars had lost. The engine adds the
+    checks llhttp leaves to servers, and builds uWSGI's request vars itself
+    so the rest of uWSGI is unchanged. llhttp also refuses methods it does
+    not know (any token was accepted before), as uvicorn does. Throughput
+    did not change measurably: the old and new binaries alternated on the
+    bare app gave the same GET, POST, stream and WebSocket rates within
+    run-to-run noise (GET 62.3k both).
 
 ## Measurements
 
@@ -337,22 +377,25 @@ uvicorn as a baseline, by scripts in `t/asgi/`. December 2026:
 |---|---|---|---|
 | Falcon's ASGI server tests, 4.4.0 (`falcon_servers.sh`) | an application's view of a server: methods, bodies, SSE and disconnects, static files, WebSockets | 45 of 45 | 45 of 45 |
 | Autobahn\|Testsuite (`autobahn.sh`) | WebSocket protocol | 0 failures | 1 failure |
-| Http11Probe (`http11probe.sh`) | HTTP/1.1 request parsing against RFC 9110/9112: smuggling, malformed input | **54 of 170 scored tests fail** | 11 fail |
+| Http11Probe (`http11probe.sh`) | HTTP/1.1 request parsing against RFC 9110/9112: smuggling, malformed input | 170 of 170 | 159 of 170 |
 
 **Falcon** runs one test module against several real servers (uvicorn,
 daphne, Granian, Hypercorn); `t/asgi/falcon-uwsgi.patch` adds the engine.
 
-**Http11Probe** shows the engine's weakest part: it parses requests with
-uWSGI's `proto/http.c` and accepts what it should refuse with 400. Of the
-54 failures, 36 are smuggling vectors (34 of them pass on uvicorn): a
-request with both `Content-Length` and `Transfer-Encoding`, conflicting or
-non-numeric `Content-Length`s (`-1`, `+5`, `0x5`...), unknown or malformed
-transfer codings (`identity`, `chunked, chunked`, empty), obs-fold, space
-before a colon, a chunk size with a leading space. The rest: NUL and obs-fold
-reaching the application inside header values (a CR LF in a value the
-application may copy into a response), `Host` missing, repeated or with a
-path, `CONNECT` and `*` targets served, and `PRI * HTTP/2.0` answered as
-`HTTP/2.0 200`. See [Open questions](#open-questions-and-known-gaps).
+**Http11Probe** was the engine's weakest part while it parsed requests
+with uWSGI's `proto/http.c`: 54 of 170 scored tests failed, 36 of them
+request-smuggling vectors (`Content-Length` with `Transfer-Encoding`,
+conflicting or malformed lengths, unknown codings, obs-fold, space before a
+colon), plus NUL and obs-fold reaching the application inside header values,
+`Host` missing, repeated or with a path, `CONNECT` and `*` served, and
+`PRI * HTTP/2.0` answered as `HTTP/2.0 200`. That led to decision 14: with
+llhttp and the engine's own checks, all 170 pass. uvicorn's 11 failures are
+`Host` rules (missing, repeated, with a path or userinfo), an empty
+`Transfer-Encoding`, `GET *`, no header limit, and two HTTP/1.0 response
+rules (a `100 Continue` and a chunked response sent to an HTTP/1.0 client).
+Both servers get 17 scored warnings, nearly all on the same tests:
+SHOULD-level choices about unknown methods and versions, `Expect` values,
+`TRACE`, and conditional requests that the application answers.
 
 **Autobahn**: `t/asgi/autobahn.sh` runs the Autobahn|Testsuite fuzzing client (301 cases;
 the permessage-deflate ones, 12.* and 13.*, are left out) against the
@@ -380,14 +423,6 @@ has not been measured.
 
 ## Open questions and known gaps
 
-- **Request validation is too lenient** (Http11Probe, see
-  [Conformance](#conformance)). It is a request-smuggling risk wherever a
-  proxy or another server in front parses the same bytes differently. nginx
-  rewrites requests before passing them on, which narrows it, but an engine
-  facing clients, or behind a proxy that passes requests through, needs a
-  strict check of the request head (framing headers, field syntax, `Host`)
-  and of chunk sizes before anything else runs.
-
 - **Blocking code in the application** stalls every connection of the
   worker, as under any async server; with batching it also holds back what
   was sent just before it. Whether the aggregator's streaming and realtime
@@ -397,8 +432,6 @@ has not been measured.
 - **No per-request timeouts** beyond the head (`--socket-timeout`) and the
   write timeout: request bodies have none, and the engine does not arm
   uWSGI's harakiri.
-- **Header fidelity** is limited by uWSGI's CGI-style variables (see
-  [Requests](#requests)).
 - **The listen queue:** the engine never re-runs `listen()`, so uWSGI's
   `listen` (default 100) is the real accept queue. uvicorn under the current
   worker override raises it to 2048 itself. Set `listen` when switching.
@@ -425,6 +458,7 @@ has not been measured.
 | `plugins/asgi/proxy.c` | trusted proxies, `X-Forwarded-For` and `X-Forwarded-Proto` |
 | `plugins/asgi/lifespan.c` | lifespan, the serving main task, closing the loop |
 | `plugins/asgi/types.c` | the C callables given to the loop and the application |
+| `plugins/asgi/llhttp/` | llhttp, as released (MIT): replaced by a newer release, never edited |
 | `t/asgi/test_asgi.py`, `t/asgi/apps.py` | the tests, against real uWSGI processes, and their application |
 | `t/asgi/bench/` | the benchmark suite (its own README) |
 | `t/asgi/autobahn.sh` | the Autobahn WebSocket conformance run |

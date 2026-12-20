@@ -1,4 +1,5 @@
 #include "../python/uwsgi_python.h"
+#include "llhttp/llhttp.h"
 
 /*
 
@@ -73,13 +74,6 @@ extern struct uwsgi_python up;
 // seconds a peer has to complete a closing handshake
 #define ASGI_WS_CLOSE_TIMEOUT	10
 
-// request body framing
-#define ASGI_CHUNK_SIZE		0
-#define ASGI_CHUNK_EXT		1
-#define ASGI_CHUNK_DATA		2
-#define ASGI_CHUNK_DATA_END	3
-#define ASGI_CHUNK_TRAILER	4
-
 // a queue of bytes: the content is buf[pos..len)
 struct asgi_buf {
 	char *buf;
@@ -89,6 +83,14 @@ struct asgi_buf {
 };
 
 struct asgi_msg;
+
+// a header of the request head being parsed: offsets in wsgi_req->proto_parser_buf
+struct asgi_hdr {
+	uint32_t name;
+	uint32_t name_len;
+	uint32_t value;
+	uint32_t value_len;
+};
 
 struct asgi_conn {
 	int id;
@@ -162,12 +164,43 @@ struct asgi_conn {
 	// seconds: a response whose writing makes no progress is dropped after it (0 = not writing)
 	time_t write_deadline;
 
-	// request body still to come (Content-Length framing)
+	// request body still to come (uwsgi sockets: Content-Length framing)
 	uint64_t body_remaining;
-	// chunked request body decoder
-	uint8_t chunk_state;
-	uint8_t chunk_digits;
-	uint64_t chunk_remaining;
+
+	/*
+		HTTP sockets: llhttp parses the request stream, head and body. The
+		head is read into wsgi_req->proto_parser_buf and the callbacks note
+		where its parts are (offsets), for the scope and the request vars.
+	*/
+	llhttp_t parser;
+	// bytes of proto_parser_buf llhttp has parsed
+	uint32_t head_parsed;
+	uint32_t method;
+	uint32_t method_len;
+	uint32_t url;
+	uint32_t url_len;
+	struct asgi_hdr *hdrs;
+	uint16_t nhdrs;
+	uint16_t hdrs_cap;
+	// what the last header callback was about (0 none, 1 name, 2 value)
+	uint8_t hdr_state;
+	unsigned int head_done:1;
+	// the PROXY protocol line of the connection has been taken (--enable-proxy-protocol)
+	unsigned int proxy_done:1;
+	// the PROXY line named the client: it is the scope's client (and server)
+	unsigned int proxied:1;
+	// the request is refused with this status before it reaches the application
+	uint16_t head_status;
+	// the client's address, as REMOTE_ADDR (or what the PROXY line says)
+	char remote_addr[INET6_ADDRSTRLEN + 1];
+	uint8_t remote_addr_len;
+	char remote_port[6];
+	uint8_t remote_port_len;
+	// the PROXY line's destination, as SERVER_ADDR and SERVER_PORT
+	char server_addr[INET6_ADDRSTRLEN + 1];
+	uint8_t server_addr_len;
+	char server_port[6];
+	uint8_t server_port_len;
 
 	// websocket
 	uint8_t ws_state;
@@ -338,6 +371,10 @@ struct uwsgi_asgi {
 
 	time_t date_at;
 	char date[32];
+
+	llhttp_settings_t llhttp_settings;
+	// headers a request head can have (the request vars must fit in --max-vars)
+	uint16_t max_headers;
 };
 
 extern struct uwsgi_asgi uasgi;
@@ -382,6 +419,9 @@ static inline void asgi_buf_consume(struct asgi_buf *ab, size_t n) {
 }
 
 // http.c
+void asgi_http_parser_init(void);
+void asgi_http_conn_setup(struct asgi_conn *);
+int asgi_http_head_feed(struct asgi_conn *, size_t);
 void asgi_http_dispatch(struct asgi_conn *);
 size_t asgi_http_body_feed(struct asgi_conn *, const char *, size_t);
 void asgi_http_input(struct asgi_conn *, const char *, size_t);

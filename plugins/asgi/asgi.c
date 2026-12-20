@@ -507,6 +507,9 @@ static void asgi_loop() {
 	uasgi.clock_not_unix = strcmp(uwsgi.clock->name, "unix") && strcmp(uwsgi.clock->name, "realtime");
 	asgi_clock_sync();
 
+	// llhttp parses the requests of HTTP sockets
+	asgi_http_parser_init();
+
 	uasgi.nconns = uwsgi.async;
 	uasgi.conns = uwsgi_calloc(sizeof(struct asgi_conn) * uasgi.nconns);
 	for (i = 0; i < uasgi.nconns; i++) {

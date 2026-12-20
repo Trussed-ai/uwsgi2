@@ -96,6 +96,9 @@ static PyObject *asgi_addr_tuple(struct sockaddr *sa) {
 
 // is the client of an HTTP connection a trusted proxy? It is the same for all of its requests
 static int asgi_conn_client_trusted(struct asgi_conn *c) {
+	if (c->client_trusted < 0 && c->proxied) {
+		c->client_trusted = asgi_proxy_trusted(c->remote_addr, c->remote_addr_len);
+	}
 	if (c->client_trusted < 0) {
 		struct sockaddr *sa = (struct sockaddr *) &c->wsgi_req->client_addr;
 		char ip[INET6_ADDRSTRLEN + 1];
@@ -132,6 +135,594 @@ static void asgi_http_connection_header(struct asgi_conn *c, char *value, size_t
 	}
 }
 
+/*
+	Request heads on HTTP sockets: llhttp
+
+	llhttp (Node.js's HTTP/1.x parser, vendored in llhttp/) parses the whole
+	request stream of an HTTP socket: the head, then the body, chunked or
+	not. A head is read into wsgi_req->proto_parser_buf, so its parts stay
+	where they are and the callbacks only note their offsets (a part split
+	between two reads is contiguous in the buffer). Once the head is complete
+	the engine checks what llhttp leaves to the server, and builds the
+	request vars uWSGI's own HTTP parser would have built: the request log,
+	static files and the uwsgi.* functions work on those. The scope's headers
+	come from the head itself, as they were sent.
+
+	The parser pauses at the end of each request (on_message_complete): what
+	follows is the next request, or WebSocket frames after a handshake.
+*/
+
+static int asgi_on_method(llhttp_t *p, const char *at, size_t len) {
+	struct asgi_conn *c = p->data;
+	if (!c->method_len)
+		c->method = at - (char *) c->wsgi_req->proto_parser_buf;
+	c->method_len += len;
+	return 0;
+}
+
+static int asgi_on_url(llhttp_t *p, const char *at, size_t len) {
+	struct asgi_conn *c = p->data;
+	if (!c->url_len)
+		c->url = at - (char *) c->wsgi_req->proto_parser_buf;
+	c->url_len += len;
+	return 0;
+}
+
+static int asgi_on_header_field(llhttp_t *p, const char *at, size_t len) {
+	struct asgi_conn *c = p->data;
+	// the trailer fields of a chunked body (not in the head buffer) are not passed on
+	if (c->head_done)
+		return 0;
+	if (c->hdr_state != 1) {
+		if (c->nhdrs >= uasgi.max_headers) {
+			c->head_status = 431;
+			return -1;
+		}
+		if (c->nhdrs == c->hdrs_cap) {
+			uint16_t cap = c->hdrs_cap ? c->hdrs_cap * 2 : 32;
+			struct asgi_hdr *tmp = realloc(c->hdrs, sizeof(struct asgi_hdr) * cap);
+			if (!tmp) {
+				uwsgi_error("asgi_on_header_field()/realloc()");
+				exit(1);
+			}
+			c->hdrs = tmp;
+			c->hdrs_cap = cap;
+		}
+		struct asgi_hdr *h = &c->hdrs[c->nhdrs++];
+		h->name = at - (char *) c->wsgi_req->proto_parser_buf;
+		h->name_len = 0;
+		h->value = h->name;
+		h->value_len = 0;
+		c->hdr_state = 1;
+	}
+	c->hdrs[c->nhdrs - 1].name_len += len;
+	return 0;
+}
+
+static int asgi_on_header_value(llhttp_t *p, const char *at, size_t len) {
+	struct asgi_conn *c = p->data;
+	if (c->head_done)
+		return 0;
+	struct asgi_hdr *h = &c->hdrs[c->nhdrs - 1];
+	if (c->hdr_state != 2) {
+		h->value = at - (char *) c->wsgi_req->proto_parser_buf;
+		h->value_len = 0;
+		c->hdr_state = 2;
+	}
+	h->value_len += len;
+	return 0;
+}
+
+// llhttp drops the whitespace before a value, not the one after it
+static int asgi_on_header_value_complete(llhttp_t *p) {
+	struct asgi_conn *c = p->data;
+	if (c->head_done)
+		return 0;
+	struct asgi_hdr *h = &c->hdrs[c->nhdrs - 1];
+	char *buf = c->wsgi_req->proto_parser_buf;
+	while (h->value_len > 0 && (buf[h->value + h->value_len - 1] == ' ' || buf[h->value + h->value_len - 1] == '\t'))
+		h->value_len--;
+	c->hdr_state = 0;
+	return 0;
+}
+
+static int asgi_on_headers_complete(llhttp_t *p) {
+	struct asgi_conn *c = p->data;
+	c->head_done = 1;
+	return 0;
+}
+
+static int asgi_on_body(llhttp_t *p, const char *at, size_t len) {
+	struct asgi_conn *c = p->data;
+	asgi_buf_append(&c->in, at, len);
+	return 0;
+}
+
+static int asgi_on_message_complete(llhttp_t *p) {
+	struct asgi_conn *c = p->data;
+	c->body_complete = 1;
+	return HPE_PAUSED;
+}
+
+void asgi_http_parser_init() {
+	llhttp_settings_t *s = &uasgi.llhttp_settings;
+	llhttp_settings_init(s);
+	s->on_method = asgi_on_method;
+	s->on_url = asgi_on_url;
+	s->on_header_field = asgi_on_header_field;
+	s->on_header_value = asgi_on_header_value;
+	s->on_header_value_complete = asgi_on_header_value_complete;
+	s->on_headers_complete = asgi_on_headers_complete;
+	s->on_body = asgi_on_body;
+	s->on_message_complete = asgi_on_message_complete;
+	// the request vars (about 16 of the engine's own, one per distinct header) must fit in --max-vars
+	int max = (uwsgi.vec_size - (4 + 1)) / 2 - 16;
+	uasgi.max_headers = max < 16 ? 16 : max;
+}
+
+// a new HTTP connection (wsgi_req is accepted)
+void asgi_http_conn_setup(struct asgi_conn *c) {
+	struct wsgi_request *wsgi_req = c->wsgi_req;
+
+	llhttp_init(&c->parser, HTTP_REQUEST, &uasgi.llhttp_settings);
+	c->parser.data = c;
+	c->proxy_done = 0;
+	c->proxied = 0;
+	c->remote_port_len = 0;
+	c->server_addr_len = 0;
+	c->server_port_len = 0;
+
+	// REMOTE_ADDR as uWSGI's HTTP parser writes it (an IPv4-mapped IPv6 address as IPv4)
+	c->remote_addr[0] = 0;
+	if (wsgi_req->client_addr.sin.sin_family == AF_INET6) {
+		struct sockaddr_in6 *sin6 = &wsgi_req->client_addr.sin6;
+		if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+			inet_ntop(AF_INET, &sin6->sin6_addr.s6_addr[12], c->remote_addr, sizeof(c->remote_addr));
+		}
+		else {
+			inet_ntop(AF_INET6, &sin6->sin6_addr, c->remote_addr, sizeof(c->remote_addr));
+		}
+		c->remote_port_len = snprintf(c->remote_port, sizeof(c->remote_port), "%u", ntohs(sin6->sin6_port));
+	}
+	else {
+		inet_ntop(AF_INET, &wsgi_req->client_addr.sin.sin_addr, c->remote_addr, sizeof(c->remote_addr));
+		if (wsgi_req->client_addr.sin.sin_family == AF_INET)
+			c->remote_port_len = snprintf(c->remote_port, sizeof(c->remote_port), "%u", ntohs(wsgi_req->client_addr.sin.sin_port));
+	}
+	c->remote_addr_len = strlen(c->remote_addr);
+}
+
+// copy at most size - 1 bytes and terminate them
+static uint8_t asgi_copy_field(char *dst, size_t size, char *src, uint16_t len) {
+	if (len >= size)
+		len = size - 1;
+	memcpy(dst, src, len);
+	dst[len] = 0;
+	return len;
+}
+
+/*
+	--enable-proxy-protocol: a PROXY v1 line may come before the first
+	request of a connection. Returns 0 when it is taken (or absent), 1 when
+	more bytes are needed, -1 when it is invalid.
+*/
+static int asgi_http_proxy_line(struct asgi_conn *c) {
+	struct wsgi_request *wsgi_req = c->wsgi_req;
+	char *buf = wsgi_req->proto_parser_buf;
+	size_t pos = wsgi_req->proto_parser_pos;
+
+	if (memcmp(buf, "PROXY ", UMIN(pos, 6))) {
+		c->proxy_done = 1;
+		return 0;
+	}
+	char *lf = memchr(buf, '\n', pos);
+	if (!lf)
+		return pos > 107 ? -1 : 1;
+
+	char *src = NULL, *dst = NULL, *src_port = NULL, *dst_port = NULL;
+	uint16_t src_len = 0, dst_len = 0, src_port_len = 0, dst_port_len = 0;
+	proxy1_parse(buf, lf + 1, &src, &src_len, &dst, &dst_len, &src_port, &src_port_len, &dst_port, &dst_port_len);
+	if (src) {
+		c->proxied = 1;
+		c->remote_addr_len = asgi_copy_field(c->remote_addr, sizeof(c->remote_addr), src, src_len);
+		c->remote_port_len = src_port ? asgi_copy_field(c->remote_port, sizeof(c->remote_port), src_port, src_port_len) : 0;
+	}
+	if (dst) {
+		c->server_addr_len = asgi_copy_field(c->server_addr, sizeof(c->server_addr), dst, dst_len);
+		c->server_port_len = dst_port ? asgi_copy_field(c->server_port, sizeof(c->server_port), dst_port, dst_port_len) : 0;
+	}
+
+	// the request starts after the line
+	size_t used = (lf + 1) - buf;
+	memmove(buf, buf + used, pos - used);
+	wsgi_req->proto_parser_pos -= used;
+	c->proxy_done = 1;
+	return 0;
+}
+
+// llhttp's verdict on a request it refused, as an HTTP status
+static int asgi_http_parse_status(struct asgi_conn *c, llhttp_errno_t err) {
+	if (c->head_status)
+		return c->head_status;
+	switch (err) {
+	case HPE_INVALID_VERSION:
+		// a version that is not HTTP/1.0 or 1.1, or a malformed request line after one
+		return (c->parser.http_major == 1 && c->parser.http_minor <= 1) ? 400 : 505;
+	case HPE_PAUSED_H2_UPGRADE:
+		return 505;
+	default:
+		return 400;
+	}
+}
+
+// the authority of a Host header: no path, query, fragment, userinfo or whitespace
+static int asgi_http_host_valid(const char *v, size_t len) {
+	size_t i;
+	for (i = 0; i < len; i++) {
+		char ch = v[i];
+		if (ch == '/' || ch == '?' || ch == '#' || ch == '@' || ch == ' ' || ch == '\t' || ch == '\\')
+			return 0;
+	}
+	return 1;
+}
+
+/*
+	What llhttp leaves to the server (RFC 9112): the HTTP version, Host,
+	the transfer codings, the request-target forms. Sets c->head_status when
+	the request is refused.
+*/
+static void asgi_http_check_head(struct asgi_conn *c) {
+	llhttp_t *p = &c->parser;
+	char *buf = c->wsgi_req->proto_parser_buf;
+	int i, hosts = 0, codings = 0, unknown = 0;
+
+	if (p->http_major != 1 || p->http_minor > 1) {
+		c->head_status = 505;
+		return;
+	}
+	// a tunnel cannot be an ASGI application
+	if (p->method == HTTP_CONNECT) {
+		c->head_status = 501;
+		return;
+	}
+	// "*" only for a server-wide OPTIONS
+	if (c->url_len == 1 && buf[c->url] == '*' && p->method != HTTP_OPTIONS) {
+		c->head_status = 400;
+		return;
+	}
+
+	for (i = 0; i < c->nhdrs; i++) {
+		struct asgi_hdr *h = &c->hdrs[i];
+		char *name = buf + h->name, *value = buf + h->value;
+		if (h->name_len == 4 && !strncasecmp(name, "host", 4)) {
+			hosts++;
+			if (!asgi_http_host_valid(value, h->value_len)) {
+				c->head_status = 400;
+				return;
+			}
+		}
+		else if (h->name_len == 17 && !strncasecmp(name, "transfer-encoding", 17)) {
+			// llhttp makes sure chunked is the last coding: any other one is unknown here
+			char *v = value, *end = value + h->value_len;
+			while (v < end) {
+				char *comma = memchr(v, ',', end - v);
+				char *e = comma ? comma : end;
+				char *a = v, *b = e;
+				while (a < b && (*a == ' ' || *a == '\t'))
+					a++;
+				while (b > a && (b[-1] == ' ' || b[-1] == '\t'))
+					b--;
+				codings++;
+				if (b - a != 7 || strncasecmp(a, "chunked", 7))
+					unknown = 1;
+				v = comma ? comma + 1 : end;
+			}
+		}
+	}
+
+	// HTTP/1.1 requires exactly one Host (RFC 9112 3.2), HTTP/1.0 at most one
+	if (hosts > 1 || (p->http_minor == 1 && hosts == 0)) {
+		c->head_status = 400;
+		return;
+	}
+	if (codings) {
+		// a transfer coding in HTTP/1.0 means faulty framing (RFC 9112 6.1)
+		if (p->http_minor == 0) {
+			c->head_status = 400;
+			return;
+		}
+		if (unknown || codings > 1) {
+			c->head_status = 501;
+			return;
+		}
+	}
+}
+
+// add a request var: -1 when the vars buffer is full
+static int asgi_req_var(struct wsgi_request *wsgi_req, char *key, uint16_t keylen, char *val, size_t vallen) {
+	if (vallen > 0xffff)
+		return -1;
+	uint16_t n = proto_base_add_uwsgi_var(wsgi_req, key, keylen, val, vallen);
+	if (!n)
+		return -1;
+	wsgi_req->uh->pktsize += n;
+	return 0;
+}
+
+// a header name as a CGI var name (HTTP_ prefix included): its length
+static size_t asgi_cgi_name(char *dst, char *name, size_t len) {
+	size_t i, prefix = 5;
+	if ((len == 14 && !strncasecmp(name, "content-length", 14)) || (len == 12 && !strncasecmp(name, "content-type", 12))) {
+		prefix = 0;
+	}
+	else {
+		memcpy(dst, "HTTP_", 5);
+	}
+	for (i = 0; i < len; i++) {
+		char ch = name[i];
+		if (ch == '-')
+			ch = '_';
+		else if (ch >= 'a' && ch <= 'z')
+			ch -= 32;
+		dst[prefix + i] = ch;
+	}
+	return prefix + len;
+}
+
+// header names that are the same CGI var (case and - against _ ignored)
+static int asgi_cgi_same(char *a, char *b, size_t len) {
+	size_t i;
+	for (i = 0; i < len; i++) {
+		char x = a[i], y = b[i];
+		if (x == '-')
+			x = '_';
+		if (y == '-')
+			y = '_';
+		if (x >= 'a' && x <= 'z')
+			x -= 32;
+		if (y >= 'a' && y <= 'z')
+			y -= 32;
+		if (x != y)
+			return 0;
+	}
+	return 1;
+}
+
+/*
+	The request vars uWSGI's HTTP parser would have built from this head
+	(proto/http.c http_parse()), so that uwsgi_parse_vars() and everything
+	after it (request log, static files, uwsgi.* functions) work as for any
+	uWSGI request. The differences: an absolute-form target gives its path
+	and query, a HTTP/1.x version other than 1.0 is HTTP/1.1, and
+	REMOTE_PORT is set. Returns -1 when they do not fit the vars buffer.
+*/
+static int asgi_http_build_vars(struct asgi_conn *c) {
+	struct wsgi_request *wsgi_req = c->wsgi_req;
+	llhttp_t *p = &c->parser;
+	char *buf = wsgi_req->proto_parser_buf;
+	static char key[65536 + 8];
+	int i, j;
+
+	if (asgi_req_var(wsgi_req, "REQUEST_METHOD", 14, buf + c->method, c->method_len))
+		return -1;
+
+	// the target: origin-form, or the path and query of an absolute-form
+	char *url = buf + c->url;
+	size_t url_len = c->url_len;
+	char *slash_query = NULL;
+	if ((url_len > 7 && !strncasecmp(url, "http://", 7)) || (url_len > 8 && !strncasecmp(url, "https://", 8))) {
+		char *authority = memchr(url, ':', url_len) + 3;
+		char *end = url + url_len, *q = authority;
+		while (q < end && *q != '/' && *q != '?')
+			q++;
+		if (q == end) {
+			url = "/";
+			url_len = 1;
+		}
+		else if (*q == '?') {
+			// no path: "/" and the query
+			slash_query = uwsgi_concat2n("/", 1, q, end - q);
+			url = slash_query;
+			url_len = 1 + (end - q);
+		}
+		else {
+			url_len = end - q;
+			url = q;
+		}
+	}
+	char *qm = memchr(url, '?', url_len);
+	size_t path_len = qm ? (size_t) (qm - url) : url_len;
+	int failed = asgi_req_var(wsgi_req, "REQUEST_URI", 11, url, url_len);
+	if (!failed) {
+		char *path_info = uwsgi_malloc(path_len + 1);
+		uint16_t decoded_len = path_len;
+		http_url_decode(url, &decoded_len, path_info);
+		failed = asgi_req_var(wsgi_req, "PATH_INFO", 9, path_info, decoded_len);
+		free(path_info);
+	}
+	if (!failed)
+		failed = asgi_req_var(wsgi_req, "QUERY_STRING", 12, qm ? qm + 1 : "", qm ? url_len - path_len - 1 : 0);
+	free(slash_query);
+	if (failed)
+		return -1;
+
+	if (asgi_req_var(wsgi_req, "SERVER_PROTOCOL", 15, p->http_minor ? "HTTP/1.1" : "HTTP/1.0", 8))
+		return -1;
+	if (!uwsgi.manage_script_name && asgi_req_var(wsgi_req, "SCRIPT_NAME", 11, "", 0))
+		return -1;
+	if (asgi_req_var(wsgi_req, "SERVER_NAME", 11, uwsgi.hostname, uwsgi.hostname_len))
+		return -1;
+	if (c->server_addr_len) {
+		if (asgi_req_var(wsgi_req, "SERVER_ADDR", 11, c->server_addr, c->server_addr_len))
+			return -1;
+		if (c->server_port_len && asgi_req_var(wsgi_req, "SERVER_PORT", 11, c->server_port, c->server_port_len))
+			return -1;
+	}
+	else {
+		char *server_port = strrchr(wsgi_req->socket->name, ':');
+		if (asgi_req_var(wsgi_req, "SERVER_PORT", 11, server_port ? server_port + 1 : "80", server_port ? strlen(server_port + 1) : 2))
+			return -1;
+	}
+	if (asgi_req_var(wsgi_req, "REMOTE_ADDR", 11, c->remote_addr, c->remote_addr_len))
+		return -1;
+	if (c->remote_port_len && asgi_req_var(wsgi_req, "REMOTE_PORT", 11, c->remote_port, c->remote_port_len))
+		return -1;
+	if (wsgi_req->https_len > 0 && asgi_req_var(wsgi_req, "HTTPS", 5, wsgi_req->https, wsgi_req->https_len))
+		return -1;
+
+	// headers, in order; repeated ones (by CGI name) joined with ", " into the first
+	for (i = 0; i < c->nhdrs; i++) {
+		struct asgi_hdr *h = &c->hdrs[i];
+		char *name = buf + h->name;
+		int repeated = 0, more = 0;
+		for (j = 0; j < i && !repeated; j++)
+			repeated = c->hdrs[j].name_len == h->name_len && asgi_cgi_same(buf + c->hdrs[j].name, name, h->name_len);
+		if (repeated)
+			continue;
+		for (j = i + 1; j < c->nhdrs && !more; j++)
+			more = c->hdrs[j].name_len == h->name_len && asgi_cgi_same(buf + c->hdrs[j].name, name, h->name_len);
+		size_t keylen = asgi_cgi_name(key, name, h->name_len);
+		if (!more) {
+			if (asgi_req_var(wsgi_req, key, keylen, buf + h->value, h->value_len))
+				return -1;
+			continue;
+		}
+		struct uwsgi_buffer *ub = uwsgi_buffer_new(h->value_len + 64);
+		int bad = uwsgi_buffer_append(ub, buf + h->value, h->value_len);
+		for (j = i + 1; j < c->nhdrs && !bad; j++) {
+			struct asgi_hdr *o = &c->hdrs[j];
+			if (o->name_len == h->name_len && asgi_cgi_same(buf + o->name, name, h->name_len))
+				bad = uwsgi_buffer_append(ub, ", ", 2) || uwsgi_buffer_append(ub, buf + o->value, o->value_len);
+		}
+		if (!bad)
+			bad = asgi_req_var(wsgi_req, key, keylen, ub->buf, ub->pos);
+		uwsgi_buffer_destroy(ub);
+		if (bad)
+			return -1;
+	}
+
+	wsgi_req->uh->modifier1 = uwsgi.http_modifier1;
+	wsgi_req->uh->modifier2 = uwsgi.http_modifier2;
+	return 0;
+}
+
+/*
+	n more bytes of an HTTP request head are in proto_parser_buf at
+	proto_parser_pos. Returns UWSGI_AGAIN when the head is not complete yet,
+	UWSGI_OK when it is (or when the request is refused: c->head_status),
+	-1 when the connection is to be dropped without an answer.
+
+	When the head is complete, proto_parser_remains says how many bytes
+	after the request (its body included) are in the buffer.
+*/
+int asgi_http_head_feed(struct asgi_conn *c, size_t n) {
+	struct wsgi_request *wsgi_req = c->wsgi_req;
+	wsgi_req->proto_parser_pos += n;
+
+	if (uwsgi.enable_proxy_protocol && !c->proxy_done) {
+		int ret = asgi_http_proxy_line(c);
+		if (ret > 0)
+			return UWSGI_AGAIN;
+		if (ret < 0)
+			return -1;
+	}
+
+	char *buf = wsgi_req->proto_parser_buf;
+	size_t pos = wsgi_req->proto_parser_pos;
+	if (pos == c->head_parsed)
+		return UWSGI_AGAIN;
+	llhttp_errno_t err = llhttp_execute(&c->parser, buf + c->head_parsed, pos - c->head_parsed);
+	c->head_parsed = pos;
+
+	if (err == HPE_OK) {
+		if (!c->head_done) {
+			if (pos >= uwsgi.buffer_size) {
+				c->head_status = 431;
+				return UWSGI_OK;
+			}
+			return UWSGI_AGAIN;
+		}
+		// the body goes on in the next reads
+		wsgi_req->proto_parser_remains = 0;
+	}
+	else if (err == HPE_PAUSED || err == HPE_PAUSED_UPGRADE) {
+		const char *stop = llhttp_get_error_pos(&c->parser);
+		wsgi_req->proto_parser_remains = (buf + pos) - stop;
+		wsgi_req->proto_parser_remains_buf = (char *) stop;
+	}
+	else {
+		c->head_status = asgi_http_parse_status(c, err);
+		return UWSGI_OK;
+	}
+
+	asgi_http_check_head(c);
+	if (!c->head_status && asgi_http_build_vars(c)) {
+		uwsgi_log("[asgi] the request vars do not fit in %u bytes, consider increasing --buffer-size\n", uwsgi.buffer_size);
+		c->head_status = 431;
+	}
+	return UWSGI_OK;
+}
+
+// the scope's headers, and what the server itself has to obey in them
+struct asgi_scope_headers {
+	PyObject *list;
+	// X-Forwarded-For (repeated headers joined like uvicorn does) and X-Forwarded-Proto
+	char *xff;
+	size_t xff_len;
+	char *xff_joined;
+	char *xfp;
+	size_t xfp_len;
+};
+
+// add a header to the scope (name: lowercased, its reference is taken): -1 with a Python exception
+static int asgi_scope_header(struct asgi_conn *c, struct asgi_scope_headers *sh, PyObject *name, char *value, size_t vlen) {
+	char *dst = PyBytes_AS_STRING(name);
+	size_t klen = PyBytes_GET_SIZE(name);
+
+	if (klen == 10 && !memcmp(dst, "connection", 10)) {
+		asgi_http_connection_header(c, value, vlen);
+	}
+	else if (klen == 15 && !memcmp(dst, "x-forwarded-for", 15)) {
+		if (!sh->xff) {
+			sh->xff = value;
+			sh->xff_len = vlen;
+		}
+		else {
+			char *joined = uwsgi_concat3n(sh->xff, sh->xff_len, ", ", 2, value, vlen);
+			free(sh->xff_joined);
+			sh->xff = sh->xff_joined = joined;
+			sh->xff_len += 2 + vlen;
+		}
+	}
+	else if (klen == 17 && !memcmp(dst, "x-forwarded-proto", 17)) {
+		sh->xfp = value;
+		sh->xfp_len = vlen;
+	}
+	else if (klen == 7 && !memcmp(dst, "upgrade", 7)) {
+		if (asgi_has_token(value, vlen, "websocket"))
+			c->req_upgrade = 1;
+	}
+	else if (klen == 21 && !memcmp(dst, "sec-websocket-version", 21)) {
+		if (vlen == 2 && !memcmp(value, "13", 2))
+			c->req_ws_v13 = 1;
+	}
+	else if (klen == 6 && !memcmp(dst, "expect", 6)) {
+		if (c->is_http && c->http11 && asgi_has_token(value, vlen, "100-continue"))
+			c->expect_continue = 1;
+	}
+
+	PyObject *py_value = PyBytes_FromStringAndSize(value, vlen);
+	PyObject *pair = py_value ? PyTuple_Pack(2, name, py_value) : NULL;
+	Py_DECREF(name);
+	Py_XDECREF(py_value);
+	if (!pair || PyList_Append(sh->list, pair)) {
+		Py_XDECREF(pair);
+		return -1;
+	}
+	Py_DECREF(pair);
+	return 0;
+}
+
 static PyObject *asgi_http_scope(struct asgi_conn *c) {
 	struct wsgi_request *wsgi_req = c->wsgi_req;
 	int i;
@@ -149,88 +740,70 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 	if (!headers)
 		goto error;
 
-	for (i = 0; i + 1 < wsgi_req->var_cnt; i += 2) {
-		char *key = wsgi_req->hvec[i].iov_base;
-		size_t klen = wsgi_req->hvec[i].iov_len;
-		char *value = wsgi_req->hvec[i + 1].iov_base;
-		size_t vlen = wsgi_req->hvec[i + 1].iov_len;
+	struct asgi_scope_headers sh = { headers, NULL, 0, NULL, NULL, 0 };
+	if (c->is_http) {
+		// exactly as they came: names lowercased, repeated headers kept apart
+		char *buf = wsgi_req->proto_parser_buf;
+		for (i = 0; i < c->nhdrs; i++) {
+			struct asgi_hdr *h = &c->hdrs[i];
+			PyObject *name = PyBytes_FromStringAndSize(NULL, h->name_len);
+			if (!name)
+				break;
+			char *dst = PyBytes_AS_STRING(name);
+			for (j = 0; j < h->name_len; j++) {
+				char ch = buf[h->name + j];
+				dst[j] = (ch >= 'A' && ch <= 'Z') ? ch + 32 : ch;
+			}
+			if (asgi_scope_header(c, &sh, name, buf + h->value, h->value_len))
+				break;
+		}
+	}
+	else {
+		// from the front end's request vars (uwsgi protocol)
+		for (i = 0; i + 1 < wsgi_req->var_cnt; i += 2) {
+			char *key = wsgi_req->hvec[i].iov_base;
+			size_t klen = wsgi_req->hvec[i].iov_len;
+			char *value = wsgi_req->hvec[i + 1].iov_base;
+			size_t vlen = wsgi_req->hvec[i + 1].iov_len;
 
-		if (klen > 5 && !memcmp(key, "HTTP_", 5)) {
-			key += 5;
-			klen -= 5;
-		}
-		else if ((klen == 12 && !memcmp(key, "CONTENT_TYPE", 12)) || (klen == 14 && !memcmp(key, "CONTENT_LENGTH", 14))) {
-			// front-ends pass them even when the request has none
-			if (!vlen)
-				continue;
-		}
-		else {
-			continue;
-		}
-
-		PyObject *name = PyBytes_FromStringAndSize(NULL, klen);
-		if (!name) {
-			Py_DECREF(headers);
-			goto error;
-		}
-		char *dst = PyBytes_AS_STRING(name);
-		for (j = 0; j < klen; j++) {
-			char ch = key[j];
-			if (ch == '_')
-				dst[j] = '-';
-			else if (ch >= 'A' && ch <= 'Z')
-				dst[j] = ch + 32;
-			else
-				dst[j] = ch;
-		}
-
-		// the headers the server itself has to obey
-		if (klen == 10 && !memcmp(dst, "connection", 10)) {
-			asgi_http_connection_header(c, value, vlen);
-		}
-		else if (klen == 17 && !memcmp(dst, "transfer-encoding", 17)) {
-			if (c->is_http && asgi_has_token(value, vlen, "chunked"))
-				c->body_chunked = 1;
-		}
-		else if (klen == 15 && !memcmp(dst, "x-forwarded-for", 15)) {
-			if (!xff) {
-				xff = value;
-				xff_len = vlen;
+			if (klen > 5 && !memcmp(key, "HTTP_", 5)) {
+				key += 5;
+				klen -= 5;
+			}
+			else if ((klen == 12 && !memcmp(key, "CONTENT_TYPE", 12)) || (klen == 14 && !memcmp(key, "CONTENT_LENGTH", 14))) {
+				// front-ends pass them even when the request has none
+				if (!vlen)
+					continue;
 			}
 			else {
-				char *joined = uwsgi_concat3n(xff, xff_len, ", ", 2, value, vlen);
-				free(xff_joined);
-				xff = xff_joined = joined;
-				xff_len += 2 + vlen;
+				continue;
 			}
-		}
-		else if (klen == 17 && !memcmp(dst, "x-forwarded-proto", 17)) {
-			xfp = value;
-			xfp_len = vlen;
-		}
-		else if (klen == 7 && !memcmp(dst, "upgrade", 7)) {
-			if (asgi_has_token(value, vlen, "websocket"))
-				c->req_upgrade = 1;
-		}
-		else if (klen == 21 && !memcmp(dst, "sec-websocket-version", 21)) {
-			if (vlen == 2 && !memcmp(value, "13", 2))
-				c->req_ws_v13 = 1;
-		}
-		else if (klen == 6 && !memcmp(dst, "expect", 6)) {
-			if (c->is_http && c->http11 && asgi_has_token(value, vlen, "100-continue"))
-				c->expect_continue = 1;
-		}
 
-		PyObject *py_value = PyBytes_FromStringAndSize(value, vlen);
-		PyObject *pair = py_value ? PyTuple_Pack(2, name, py_value) : NULL;
-		Py_DECREF(name);
-		Py_XDECREF(py_value);
-		if (!pair || PyList_Append(headers, pair)) {
-			Py_XDECREF(pair);
-			Py_DECREF(headers);
-			goto error;
+			PyObject *name = PyBytes_FromStringAndSize(NULL, klen);
+			if (!name)
+				break;
+			char *dst = PyBytes_AS_STRING(name);
+			for (j = 0; j < klen; j++) {
+				char ch = key[j];
+				if (ch == '_')
+					dst[j] = '-';
+				else if (ch >= 'A' && ch <= 'Z')
+					dst[j] = ch + 32;
+				else
+					dst[j] = ch;
+			}
+			if (asgi_scope_header(c, &sh, name, value, vlen))
+				break;
 		}
-		Py_DECREF(pair);
+	}
+	xff = sh.xff;
+	xff_len = sh.xff_len;
+	xff_joined = sh.xff_joined;
+	xfp = sh.xfp;
+	xfp_len = sh.xfp_len;
+	if (PyErr_Occurred()) {
+		Py_DECREF(headers);
+		goto error;
 	}
 
 	/*
@@ -340,7 +913,13 @@ static PyObject *asgi_http_scope(struct asgi_conn *c) {
 	if (c->is_http) {
 		// both ends of an HTTP connection are the same for all of its requests
 		if (!c->client) {
-			c->client = asgi_addr_tuple((struct sockaddr *) &wsgi_req->client_addr);
+			if (c->proxied)
+				c->client = Py_BuildValue("(s#i)", c->remote_addr, (Py_ssize_t) c->remote_addr_len, c->remote_port_len ? atoi(c->remote_port) : 0);
+			else
+				c->client = asgi_addr_tuple((struct sockaddr *) &wsgi_req->client_addr);
+		}
+		if (!c->server && c->proxied && c->server_addr_len) {
+			c->server = Py_BuildValue("(s#i)", c->server_addr, (Py_ssize_t) c->server_addr_len, c->server_port_len ? atoi(c->server_port) : 0);
 		}
 		if (!c->server) {
 			struct sockaddr_storage ss;
@@ -436,98 +1015,33 @@ error:
 }
 
 /*
-	Decode request body bytes into c->in. Returns how many bytes belong to
-	the body: what follows them is the next request.
+	Request body bytes, into c->in. Returns how many of them belong to the
+	body: what follows is the next request.
 */
 size_t asgi_http_body_feed(struct asgi_conn *c, const char *data, size_t len) {
-	size_t used = 0;
+	if (c->body_complete || !len)
+		return 0;
 
-	if (!c->body_chunked) {
-		used = UMIN(len, c->body_remaining);
-		asgi_buf_append(&c->in, data, used);
-		c->body_remaining -= used;
-		if (!c->body_remaining)
-			c->body_complete = 1;
-		return used;
+	// HTTP sockets: llhttp decodes the body (Content-Length or chunked), and pauses at its end
+	if (c->is_http) {
+		llhttp_errno_t err = llhttp_execute(&c->parser, data, len);
+		if (err == HPE_OK)
+			return len;
+		if (err == HPE_PAUSED || err == HPE_PAUSED_UPGRADE)
+			return llhttp_get_error_pos(&c->parser) - data;
+		uwsgi_log("[asgi] invalid request body: %s\n", llhttp_get_error_reason(&c->parser));
+		c->body_error = 1;
+		c->body_complete = 1;
+		c->keepalive = 0;
+		return len;
 	}
 
-	while (used < len && !c->body_complete) {
-		char ch = data[used];
-		switch (c->chunk_state) {
-		case ASGI_CHUNK_SIZE:
-			if (ch == '\n') {
-				if (!c->chunk_digits)
-					goto error;
-				c->chunk_state = c->chunk_remaining ? ASGI_CHUNK_DATA : ASGI_CHUNK_TRAILER;
-				c->chunk_digits = 0;
-			}
-			else if (ch == ';') {
-				c->chunk_state = ASGI_CHUNK_EXT;
-			}
-			else if (ch != '\r' && ch != ' ' && ch != '\t') {
-				int digit;
-				if (ch >= '0' && ch <= '9')
-					digit = ch - '0';
-				else if (ch >= 'a' && ch <= 'f')
-					digit = ch - 'a' + 10;
-				else if (ch >= 'A' && ch <= 'F')
-					digit = ch - 'A' + 10;
-				else
-					goto error;
-				if (++c->chunk_digits > 15)
-					goto error;
-				c->chunk_remaining = (c->chunk_remaining << 4) | digit;
-			}
-			used++;
-			break;
-		case ASGI_CHUNK_EXT:
-			if (ch == '\n') {
-				if (!c->chunk_digits)
-					goto error;
-				c->chunk_state = c->chunk_remaining ? ASGI_CHUNK_DATA : ASGI_CHUNK_TRAILER;
-				c->chunk_digits = 0;
-			}
-			used++;
-			break;
-		case ASGI_CHUNK_DATA: {
-			size_t n = UMIN(len - used, c->chunk_remaining);
-			asgi_buf_append(&c->in, data + used, n);
-			used += n;
-			c->chunk_remaining -= n;
-			if (!c->chunk_remaining)
-				c->chunk_state = ASGI_CHUNK_DATA_END;
-			break;
-		}
-		case ASGI_CHUNK_DATA_END:
-			if (ch == '\n') {
-				c->chunk_state = ASGI_CHUNK_SIZE;
-				c->chunk_digits = 0;
-			}
-			else if (ch != '\r') {
-				goto error;
-			}
-			used++;
-			break;
-		case ASGI_CHUNK_TRAILER:
-			// trailer lines up to an empty one (chunk_digits: the line has content)
-			if (ch == '\n') {
-				if (!c->chunk_digits)
-					c->body_complete = 1;
-				c->chunk_digits = 0;
-			}
-			else if (ch != '\r') {
-				c->chunk_digits = 1;
-			}
-			used++;
-			break;
-		}
-	}
-	return used;
-
-error:
-	c->body_error = 1;
-	c->body_complete = 1;
-	c->keepalive = 0;
+	// uwsgi sockets: Content-Length (front ends do not pass chunked bodies)
+	size_t used = UMIN(len, c->body_remaining);
+	asgi_buf_append(&c->in, data, used);
+	c->body_remaining -= used;
+	if (!c->body_remaining)
+		c->body_complete = 1;
 	return used;
 }
 
@@ -575,7 +1089,6 @@ void asgi_http_input(struct asgi_conn *c, const char *data, size_t len) {
 		data += used;
 		len -= used;
 		if (c->body_error) {
-			uwsgi_log("[asgi] invalid chunked request body\n");
 			asgi_request_finish(c, 1);
 			return;
 		}
@@ -1272,6 +1785,63 @@ static void asgi_dispatch_context_reset(PyObject *token) {
 }
 
 /*
+	A request llhttp or the engine's own checks refused: answered with
+	status and the connection closed, without calling the application. The
+	request log shows what could be read of it.
+*/
+static void asgi_http_refuse(struct asgi_conn *c) {
+	struct wsgi_request *wsgi_req = c->wsgi_req;
+	char *buf = wsgi_req->proto_parser_buf;
+	int status = c->head_status;
+	const char *reason;
+
+	switch (status) {
+	case 431:
+		reason = "Request Header Fields Too Large";
+		break;
+	case 501:
+		reason = "Not Implemented";
+		break;
+	case 505:
+		reason = "HTTP Version Not Supported";
+		break;
+	default:
+		reason = "Bad Request";
+	}
+
+	// the log is written after proto_parser_buf is freed: copy what it shows into the vars buffer
+	wsgi_req->uh->pktsize = 0;
+	wsgi_req->protocol = "HTTP/1.1";
+	wsgi_req->protocol_len = 8;
+	if (c->method_len && c->method_len < 64) {
+		uint16_t at = wsgi_req->uh->pktsize + 2 + 14 + 2;
+		if (!asgi_req_var(wsgi_req, "REQUEST_METHOD", 14, buf + c->method, c->method_len)) {
+			wsgi_req->method = wsgi_req->buffer + at;
+			wsgi_req->method_len = c->method_len;
+		}
+	}
+	if (c->url_len) {
+		uint16_t at = wsgi_req->uh->pktsize + 2 + 11 + 2;
+		size_t len = UMIN(c->url_len, 1024);
+		if (!asgi_req_var(wsgi_req, "REQUEST_URI", 11, buf + c->url, len)) {
+			wsgi_req->uri = wsgi_req->buffer + at;
+			wsgi_req->uri_len = len;
+		}
+	}
+	wsgi_req->remote_addr = c->remote_addr;
+	wsgi_req->remote_addr_len = c->remote_addr_len;
+	wsgi_req->proto_parser_remains = 0;
+
+	c->state = ASGI_ACTIVE;
+	c->deadline = 0;
+	uasgi.busy++;
+	c->http11 = 1;
+	c->head_only = wsgi_req->method_len == 4 && !memcmp(wsgi_req->method, "HEAD", 4);
+	c->body_complete = 1;
+	asgi_http_error_response(c, status, (char *) reason, NULL, NULL);
+}
+
+/*
 	uWSGI's static file serving (static-map, check-static...) has answered
 	the request while its variables were parsed: the response went through
 	the connection (asgi_conn_hook_socket), and the request is over once it
@@ -1293,15 +1863,19 @@ static void asgi_http_static(struct asgi_conn *c) {
 	v = uwsgi_get_var(wsgi_req, "HTTP_CONNECTION", 15, &vlen);
 	if (v)
 		asgi_http_connection_header(c, v, vlen);
-	v = uwsgi_get_var(wsgi_req, "HTTP_TRANSFER_ENCODING", 22, &vlen);
-	if (v && c->is_http && asgi_has_token(v, vlen, "chunked"))
-		c->body_chunked = 1;
 
 	// a request body is not read: the connection cannot take another request after it
-	if (c->body_chunked || wsgi_req->post_cl > 0)
+	if (c->is_http) {
+		// unless llhttp has already parsed all of it with the head
+		if (!c->body_complete)
+			c->keepalive = 0;
+	}
+	else if (wsgi_req->post_cl > 0) {
 		c->keepalive = 0;
-	else
+	}
+	else {
 		c->body_complete = 1;
+	}
 
 	// what came along with the head is the next request
 	size_t remains = wsgi_req->proto_parser_remains;
@@ -1339,6 +1913,10 @@ void asgi_http_dispatch(struct asgi_conn *c) {
 	struct wsgi_request *wsgi_req = c->wsgi_req;
 
 	uwsgi.wsgi_req = wsgi_req;
+	if (c->is_http && c->head_status) {
+		asgi_http_refuse(c);
+		return;
+	}
 	if (uwsgi_parse_vars(wsgi_req)) {
 		// a static file was served: uWSGI prepared (or wrote) a response
 		if (wsgi_req->headers) {
@@ -1377,8 +1955,11 @@ void asgi_http_dispatch(struct asgi_conn *c) {
 		}
 	}
 
-	// the request body
-	if (!c->body_chunked) {
+	// the request body: llhttp frames it on HTTP sockets (body_complete is set when it ends)
+	if (c->is_http) {
+		c->body_chunked = (c->parser.flags & F_CHUNKED) != 0;
+	}
+	else {
 		c->body_remaining = wsgi_req->post_cl;
 		if (!c->body_remaining)
 			c->body_complete = 1;
@@ -1403,7 +1984,6 @@ void asgi_http_dispatch(struct asgi_conn *c) {
 	}
 	if (c->body_error) {
 		Py_DECREF(scope);
-		uwsgi_log("[asgi] invalid chunked request body\n");
 		asgi_request_finish(c, 1);
 		return;
 	}

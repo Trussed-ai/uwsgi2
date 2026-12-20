@@ -17,4 +17,5 @@ CFLAGS = ['-I' + path for path in paths]
 LDFLAGS = []
 LIBS = []
 
-GCC_LIST = ['asgi', 'conn', 'http', 'types', 'lifespan', 'ws', 'proxy']
+# llhttp/: Node.js's HTTP/1.x parser (MIT), the generated C of a release, vendored as it is
+GCC_LIST = ['asgi', 'conn', 'http', 'types', 'lifespan', 'ws', 'proxy', 'llhttp/llhttp', 'llhttp/api', 'llhttp/http']
