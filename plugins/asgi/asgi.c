@@ -438,6 +438,10 @@ static void asgi_loop() {
 	uasgi.request_var = PyContextVar_New("uwsgi.asgi.request", NULL);
 	if (!uasgi.request_var)
 		uwsgi_pyexit;
+	// after the application is imported: what its modules set is in every request (see asgi_request_context_enter)
+	uasgi.base_ctx = PyContext_CopyCurrent();
+	if (!uasgi.base_ctx)
+		uwsgi_pyexit;
 	uasgi.task_type = asgi_attr(asyncio, "Task");
 
 #if PY_VERSION_HEX >= 0x030c0000
@@ -448,12 +452,10 @@ static void asgi_loop() {
 			uwsgi_pyexit;
 	}
 #endif
-#ifdef ASGI_TASK_CONTEXT
 	// loop.create_task(coro, context=ctx)
 	uasgi.create_task_kwnames = Py_BuildValue("(s)", "context");
 	if (!uasgi.create_task_kwnames)
 		uwsgi_pyexit;
-#endif
 
 	uasgi.tasks = PySet_New(NULL);
 	uasgi.empty_bytes = PyBytes_FromStringAndSize("", 0);

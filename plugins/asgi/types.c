@@ -149,7 +149,6 @@ static PyObject *asgi_ready_next(PyObject *self) {
 	return NULL;
 }
 
-#if PY_VERSION_HEX >= 0x030a0000
 // the fast path used by "await": no exception object is created
 static PySendResult asgi_ready_send(PyObject *self, PyObject *arg, PyObject **result) {
 	struct asgi_ready *ar = (struct asgi_ready *) self;
@@ -157,13 +156,10 @@ static PySendResult asgi_ready_send(PyObject *self, PyObject *arg, PyObject **re
 	Py_INCREF(*result);
 	return PYGEN_RETURN;
 }
-#endif
 
 static PyAsyncMethods asgi_ready_async = {
 	.am_await = asgi_ready_self,
-#if PY_VERSION_HEX >= 0x030a0000
 	.am_send = asgi_ready_send,
-#endif
 };
 
 static PyTypeObject asgi_ready_type = {

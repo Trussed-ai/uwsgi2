@@ -10,6 +10,11 @@ import time
 from urllib.parse import parse_qs
 
 EVENTS = []
+# a context variable that requests set and read: no request may see another's value
+CALL_VAR = contextvars.ContextVar('call_var', default='-')
+# set when the module is imported: every request sees it, as under uvicorn
+IMPORT_VAR = contextvars.ContextVar('import_var', default='-')
+IMPORT_VAR.set('imported')
 TASKS = []
 
 
@@ -52,6 +57,8 @@ async def lifespan(scope, receive, send):
                 await send({'type': 'lifespan.startup.failed', 'message': 'told to fail'})
                 return
             scope['state']['started'] = 'yes'
+            # stays in the lifespan's task: requests do not see it
+            CALL_VAR.set('lifespan')
             if os.environ.get('ASGI_TEST_SHUTDOWN_FILE'):
                 # a task the application never ends: the worker cancels it when it stops
                 TASKS.append(asyncio.create_task(forever(os.environ['ASGI_TEST_SHUTDOWN_FILE'])))
@@ -325,6 +332,18 @@ async def app(scope, receive, send):
         except SystemError:
             EVENTS.append('late logvar refused')
 
+    elif path == '/ctx-set':
+        # set the context variable, maybe after waiting, then answer with size bytes
+        await asyncio.sleep(float(query.get('delay', 0)))
+        CALL_VAR.set(query['v'])
+        await respond(send, b'x' * int(query.get('size', 1)))
+
+    elif path == '/ctx-get':
+        await respond(send, CALL_VAR.get().encode())
+
+    elif path == '/ctx-import':
+        await respond(send, IMPORT_VAR.get().encode())
+
     elif path == '/start-time':
         # when the engine says the request started, and when the application runs
         start = scope['extensions']['uasgi']['start_time']
@@ -382,9 +401,6 @@ async def app(scope, receive, send):
 
     else:
         await respond(send, b'not found', status=404)
-
-
-CALL_VAR = contextvars.ContextVar('call_var', default='-')
 
 
 class SyncCallApp:

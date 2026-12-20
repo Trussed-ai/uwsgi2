@@ -18,9 +18,9 @@
 extern struct uwsgi_server uwsgi;
 extern struct uwsgi_python up;
 
-// each request's task gets its context from the engine (Task(..., context=), Python 3.11)
-#if PY_VERSION_HEX >= 0x030b0000
-#define ASGI_TASK_CONTEXT 1
+// each request's task is given its own context (Task(..., context=), loop.create_task(..., context=))
+#if PY_VERSION_HEX < 0x030b0000
+#error "the asgi plugin needs Python 3.11 or newer"
 #endif
 
 // connection states
@@ -300,6 +300,8 @@ struct uwsgi_asgi {
 	PyObject *call_soon;
 	// the request of the running task: its receive() callable (see asgi_current_wsgi_req)
 	PyObject *request_var;
+	// the engine's context when serving starts: every request's context is a copy of it
+	PyObject *base_ctx;
 	// connections with batched output, and the callback that writes it
 	struct asgi_conn *dirty;
 	PyObject *flush_cb;

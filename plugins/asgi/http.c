@@ -1776,20 +1776,23 @@ void asgi_http_task_finished(struct asgi_conn *c, uint64_t gen, PyObject *task) 
 	they are created, so the request's task and the ones it starts know their
 	request, and uwsgi.* functions (uwsgi.set_logvar()...) act on it.
 
-	From Python 3.11 the request gets a context of its own, a copy of the
-	engine's with the variable set. The application is called inside it and
-	it is given to the task (Task(..., context=)), which runs in it without
-	copying it again; the engine's own context is never changed. Before 3.11
-	the variable is set in the engine's context and reset once the task has
-	copied it.
+	Every request gets a context of its own, a copy of uasgi.base_ctx (the
+	engine's context when serving started, after the application was
+	imported) with the variable set. The application is called inside it,
+	and it is given to the task (Task(..., context=)), which runs in it.
 
-	asgi_request_context_enter() returns the context (3.11) or the token, a
-	new reference, or NULL when it failed: the request then runs without
-	the variable.
+	It is never a copy of the context current at dispatch: that can be
+	another request's. The event loop runs a callback in the context it was
+	registered from, and the engine registers some from a request's task
+	(a write that blocks, a flush of batched output) and dispatches the next
+	request of the connection from them, or from the end of the previous
+	request's task. Nothing a request sets in a context variable reaches
+	another request.
+
+	Returns the context, a new reference, or NULL with the exception printed.
 */
 static PyObject *asgi_request_context_enter(PyObject *receive) {
-#ifdef ASGI_TASK_CONTEXT
-	PyObject *ctx = PyContext_CopyCurrent();
+	PyObject *ctx = PyContext_Copy(uasgi.base_ctx);
 	if (ctx) {
 		if (!PyContext_Enter(ctx)) {
 			PyObject *token = PyContextVar_Set(uasgi.request_var, receive);
@@ -1801,11 +1804,6 @@ static PyObject *asgi_request_context_enter(PyObject *receive) {
 		}
 		Py_DECREF(ctx);
 	}
-#else
-	PyObject *token = PyContextVar_Set(uasgi.request_var, receive);
-	if (token)
-		return token;
-#endif
 	asgi_print_exception("request context");
 	return NULL;
 }
@@ -1816,13 +1814,8 @@ static void asgi_request_context_leave(PyObject *rctx) {
 		return;
 	PyObject *type, *value, *tb;
 	PyErr_Fetch(&type, &value, &tb);
-#ifdef ASGI_TASK_CONTEXT
 	if (PyContext_Exit(rctx))
 		PyErr_Clear();
-#else
-	if (PyContextVar_Reset(uasgi.request_var, rctx))
-		PyErr_Clear();
-#endif
 	PyErr_Restore(type, value, tb);
 }
 
@@ -2036,25 +2029,20 @@ void asgi_http_dispatch(struct asgi_conn *c) {
 	if (c->ws) {
 		asgi_ws_begin(c, receive);
 	}
-	// the request's context (see asgi_request_context_enter)
+	// the request's own context (see asgi_request_context_enter): without it, no request
 	PyObject *rctx = receive ? asgi_request_context_enter(receive) : NULL;
 
 	PyObject *coro = NULL;
-	if (receive && send) {
+	if (rctx && send) {
 		PyObject *args[3] = { scope, receive, send };
 		coro = PyObject_Vectorcall(uasgi.callable, args, 3, NULL);
 	}
-#ifdef ASGI_TASK_CONTEXT
 	// a context cannot be entered twice: the task enters it to run
 	asgi_request_context_leave(rctx);
-#endif
 	Py_DECREF(scope);
 	Py_XDECREF(receive);
 	Py_XDECREF(send);
 	if (!coro) {
-#ifndef ASGI_TASK_CONTEXT
-		asgi_request_context_leave(rctx);
-#endif
 		Py_XDECREF(rctx);
 		asgi_print_exception("application");
 		if (c->gen == gen && c->state == ASGI_ACTIVE)
@@ -2063,24 +2051,17 @@ void asgi_http_dispatch(struct asgi_conn *c) {
 	}
 
 	PyObject *task;
-#ifdef ASGI_TASK_CONTEXT
-	// None, when the context could not be made: the task copies the engine's
-	PyObject *ctx = rctx ? rctx : Py_None;
 	if (uasgi.task_kwnames) {
 		// run the application right now, up to its first real wait
-		PyObject *args[4] = { coro, uasgi.loop, Py_True, ctx };
+		PyObject *args[4] = { coro, uasgi.loop, Py_True, rctx };
 		task = PyObject_Vectorcall(uasgi.task_type, args, 1, uasgi.task_kwnames);
 	}
 	else {
-		PyObject *args[2] = { coro, ctx };
+		PyObject *args[2] = { coro, rctx };
 		task = PyObject_Vectorcall(uasgi.create_task, args, 1, uasgi.create_task_kwnames);
 	}
-#else
-	task = PyObject_CallOneArg(uasgi.create_task, coro);
-	asgi_request_context_leave(rctx);
-#endif
 	Py_DECREF(coro);
-	Py_XDECREF(rctx);
+	Py_DECREF(rctx);
 	if (!task) {
 		asgi_print_exception("application task");
 		if (c->gen == gen && c->state == ASGI_ACTIVE)

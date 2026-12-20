@@ -26,9 +26,10 @@ python uwsgiconfig.py --build asgi        # buildconf/asgi.ini: main_plugin = py
 The build does not track header changes. After editing `uwsgi.h` or
 `plugins/asgi/asgi.h`, run `find plugins -name '*.o' -delete` first.
 
+It needs Python 3.11 or newer (the build stops with an error otherwise).
 Python 3.12 or newer starts each request's task eagerly: the application runs
-right away, up to its first real wait. Older versions start tasks through the
-event loop.
+right away, up to its first real wait. On 3.11 tasks start through the event
+loop.
 
 ## Running
 
@@ -340,10 +341,14 @@ uwsgi.get_logvar('request_id')                  # b'...' or None
 - **Which request:** `uwsgi.*` functions act on the request of the asyncio
   task that calls them, and of the tasks that task starts. The engine keeps
   the request in a context variable, so this holds with many requests in
-  flight and anywhere in the application's code. Each request has a
-  context of its own (Python 3.11 and newer): context variables the
-  application sets, even while it is being called, do not reach other
-  requests.
+  flight and anywhere in the application's code.
+- **Context variables:** each request starts from a context of its own, a
+  copy of the worker's context as it was after the application was
+  imported. What a request sets, even while the application is being
+  called, never reaches another request: not the next one on a keep-alive
+  connection, nor a pipelined one. Values set at import time are in every
+  request; values set during lifespan startup are in none, as with uvicorn.
+  (uvicorn itself lets a pipelined request see what the previous one set.)
 - **When:** a variable must be set before the request ends, because its
   line is written then. A task that outlives its request gets `SystemError`.
 - **WebSockets:** a variable set before `websocket.accept` is in both lines.

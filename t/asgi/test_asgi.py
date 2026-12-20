@@ -1467,6 +1467,49 @@ class RequestContextTest(unittest.TestCase):
             client.close()
         self.assertEqual(get('/call-var')[2], b'-')
 
+    def assertNoLeak(self, client, first):
+        # the request after first, on the same connection, must not see first's value
+        self.assertEqual(client.read_response()[0], 200)
+        self.assertEqual(client.read_response()[2], b'-', first)
+
+    def test_keep_alive_request_after_a_request_that_set_a_variable(self):
+        for query in ('v=k1', 'v=k2&delay=0.05'):
+            client = Client()
+            try:
+                self.assertEqual(client.get('/ctx-set?' + query)[0], 200)
+                time.sleep(0.05)
+                self.assertEqual(client.get('/ctx-get')[2], b'-', query)
+            finally:
+                client.close()
+
+    def test_pipelined_request_after_a_request_that_set_a_variable(self):
+        for query in ('v=p1', 'v=p2&delay=0.05'):
+            client = Client()
+            try:
+                client.send(b'GET /ctx-set?%s HTTP/1.1\r\nHost: a\r\n\r\nGET /ctx-get HTTP/1.1\r\nHost: a\r\n\r\n' % query.encode())
+                self.assertNoLeak(client, query)
+            finally:
+                client.close()
+
+    def test_request_after_a_blocked_write(self):
+        # the first response fills the socket: the engine waits for it to be writable
+        client = Client(rcvbuf=4096)
+        try:
+            client.send(b'GET /ctx-set?v=w1&size=4000000 HTTP/1.1\r\nHost: a\r\n\r\nGET /ctx-get HTTP/1.1\r\nHost: a\r\n\r\n')
+            time.sleep(0.3)
+            self.assertNoLeak(client, 'w1')
+        finally:
+            client.close()
+
+    def test_new_connection_after_a_request_that_set_a_variable(self):
+        self.assertEqual(get('/ctx-set?v=n1')[0], 200)
+        self.assertEqual(get('/ctx-get')[2], b'-')
+
+    def test_what_requests_start_with(self):
+        # set at import: in every request; set during lifespan startup: in none
+        self.assertEqual(get('/ctx-import')[2], b'imported')
+        self.assertEqual(get('/ctx-get')[2], b'-')
+
     def test_logvar_set_by_the_call(self):
         self.assertEqual(get('/call-var?rid=c1')[2], b'-')
         self.assertEqual([line[3:] for line in wait_log(self.server, 'RC /call-var?rid=c1')], ['/call-var?rid=c1 rid=c1'])

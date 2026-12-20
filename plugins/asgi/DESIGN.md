@@ -146,13 +146,12 @@ plane, which serves its own frontend from FastAPI, is the reason for
   task, and every task it starts, inherits. The engine sets uWSGI's
   `current_wsgi_req` hook from it, so `uwsgi.*` functions
   (`uwsgi.set_logvar()`...) act on the request of the running task. A task
-  that outlives its request gets `SystemError`. On Python 3.11 and newer
-  each request gets a context of its own, a copy of the engine's with the
-  variable set: the application is called in it and its task runs in it
-  (`Task(..., context=)`). The engine's own context never changes, so what
-  an application sets while it is being called stays with its request.
-  Before 3.11 the variable is set in the engine's context and reset once
-  the task has copied it.
+  that outlives its request gets `SystemError`. Each request gets a
+  context of its own: a copy of a snapshot taken when the engine starts,
+  after the application is imported (`uasgi.base_ctx`), with the variable
+  set. The application is called in it and its task runs in it
+  (`Task(..., context=)`), so nothing a request sets reaches another (see
+  decision 15).
 - **Proxy headers** follow uvicorn's `ProxyHeadersMiddleware`, so an
   application sees the same scope under either server. The scheme comes
   from the socket or from trusted proxies only: uWSGI's core copies
@@ -243,6 +242,12 @@ Break one of these and something fails far from the change.
   body's trailer fields come in other buffers). The buffer is freed when the
   request ends, before the request log is written: what the log of a
   refused request shows is copied into the vars buffer first.
+- **A request's context is a copy of `uasgi.base_ctx`,** never of the
+  context current at dispatch. The event loop runs each callback in the
+  context it was registered from, and the engine registers some from a
+  request's task (a write that blocks, a flush) and dispatches the next
+  request from them: a copy of the current context hands one request's
+  context variables to the next.
 - **SIGPIPE is ignored** in the worker, as asyncio expects: uWSGI's own
   handler would call `current_wsgi_req()` from a signal handler, which must
   not run Python code.
@@ -348,6 +353,17 @@ In order. The commit messages of the `asgi` branch have the details.
     did not change measurably: the old and new binaries alternated on the
     bare app gave the same GET, POST, stream and WebSocket rates within
     run-to-run noise (GET 62.3k both).
+15. **Requests' contexts are isolated, and Python 3.11 is required.** Tasks
+    copied the context current at dispatch, and that was often the previous
+    request's: a pipelined request, or with `--asgi-loop-poll` the request
+    after a write that blocked, saw the context variables the previous
+    request's task had set, and a variable set while the application was
+    being called stayed in the engine's context for every later request.
+    uvicorn has the same flaw with pipelined requests. Every request now
+    starts from a copy of one snapshot taken at startup, handed to its task
+    with `Task(..., context=)` (Python 3.11), so 3.10 and older were
+    dropped (3.10 reached its end of life in October 2026). The tests try
+    each path in every loop mode.
 
 ## Measurements
 
@@ -371,7 +387,10 @@ between runs and machines, ratios are what matters.
   2.4× uvicorn on plain requests, more on bursts of writes.
 - **Under FastAPI** the framework dominates: the engine is a few percent to
   10% ahead on request/response, more on WebSockets and files. Profiles put
-  the engine's own code at 2–3% of a FastAPI worker.
+  the engine's own code at 2–3% of a FastAPI worker. A FastAPI request
+  costs the worker about 115 µs against about 16 µs for the bare app, which
+  is why the aggregator is moving off FastAPI (planned for long, decided in
+  December 2026): from then on the bare numbers are the ones that matter.
 - **With request logging on** (`ACCESS_LOG=1`), uvicorn loses about half its
   throughput (43 µs a line), the engine about a fifth (4 µs a line).
 - **Behind nginx** the ratios hold for plain requests; large WebSocket
