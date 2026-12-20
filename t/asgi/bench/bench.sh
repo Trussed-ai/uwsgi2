@@ -21,14 +21,18 @@
 #   ws      WebSocket echo, 32-byte messages, 16 connections sending 50 at a time
 #   ws1     WebSocket echo, 32-byte messages, 64 connections, one at a time (ping-pong)
 #   ws16k   WebSocket echo, 16 KB messages, 16 connections sending 4 at a time
-#   asset   GET of an 8 KB static file (fastapi only: StaticFiles, like a bundled frontend)
-#   bundle  GET of a 3.3 MB static file (fastapi only), the size of a frontend's JS bundle
-#   spa     GET of a page of the single-page application: index.html by FileResponse (fastapi only)
+#   asset   GET of an 8 KB static file (framework applications only: the framework's static
+#           files, like a bundled frontend)
+#   bundle  GET of a 3.3 MB static file (framework applications only), the size of a frontend's
+#           JS bundle
+#   spa     GET of a page of the single-page application: index.html (framework applications only)
 #           (the file cases are left out of the default CASES)
 #
 # Applications (APPS, default "hello"):
-#   hello    hello.py, a bare ASGI application
-#   fastapi  fastapi_app.py, the same cases through FastAPI and Starlette
+#   hello       hello.py, a bare ASGI application
+#   starlette   starlette_app.py, the same cases through Starlette (JSON with the standard library)
+#   fastapi     fastapi_app.py, the handlers of starlette_app.py as FastAPI routes (no Pydantic)
+#   blacksheep  blacksheep_app.py, the same cases through BlackSheep
 #
 # Environment:
 #   VIA, CASES, APPS
@@ -181,18 +185,23 @@ route() {
 	hello:post) echo /echo ;;
 	hello:stream) echo /stream ;;
 	hello:*) echo / ;;
-	fastapi:get | fastapi:close) echo /json ;;
-	fastapi:post) echo /completion ;;
-	fastapi:stream) echo /stream ;;
-	fastapi:ws*) echo /ws ;;
-	fastapi:asset) echo /static/assets/app.css ;;
-	fastapi:bundle) echo /static/assets/index.js ;;
-	fastapi:spa) echo /static/settings/profile ;;
+	# the framework applications
+	*:get | *:close) echo /json ;;
+	*:post) echo /completion ;;
+	*:stream) echo /stream ;;
+	*:ws*) echo /ws ;;
+	*:asset) echo /static/assets/app.css ;;
+	*:bundle) echo /static/assets/index.js ;;
+	*:spa) echo /static/settings/profile ;;
 	esac
 }
 
 module() {
-	[ "$1" = fastapi ] && echo fastapi_app:app || echo hello:app
+	case "$1" in
+	hello) echo hello:app ;;
+	starlette | fastapi | blacksheep) echo "$1_app:app" ;;
+	*) echo "unknown application: $1" >&2; return 1 ;;
+	esac
 }
 
 start_backend() {
@@ -358,7 +367,7 @@ run_cases() {
 # ---------------------------------------------------------------- run
 
 case "$VIA" in *nginx*) start_nginx ;; esac
-versions=$("$PYTHON" -c 'import sys, importlib.metadata as m; print("python %d.%d.%d, " % sys.version_info[:3] + ", ".join("%s %s" % (p, m.version(p)) for p in ("uvicorn", "granian", "uvloop", "websockets")))')
+versions=$("$PYTHON" -c 'import sys, importlib.metadata as m; print("python %d.%d.%d, " % sys.version_info[:3] + ", ".join("%s %s" % (p, m.version(p)) for p in ("uvicorn", "granian", "uvloop", "websockets", "starlette", "fastapi", "blacksheep")))')
 echo "$versions${NGINX_RUNNING:+, nginx $("$NGINX" -v 2>&1 | sed 's/.*\///')}"
 echo "$(nproc) CPUs ($(awk -F': ' '/model name/ { print $2; exit }' /proc/cpuinfo)), ${DURATION}s per case, $ROUNDS round(s), pinned: $([ "$PIN" = 1 ] && echo yes || echo no)"
 echo "client: wrk -t2 -c64 for HTTP, ws_bench.py for WebSockets (one process per client CPU)"
