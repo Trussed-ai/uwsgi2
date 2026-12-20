@@ -40,6 +40,9 @@ ASGI_TEST_VENV=/path/to/venv python t/asgi/test_asgi.py PathsendTest StaticMapTe
 # benchmarks: own virtualenv (.tools/bench-venv), wrk in .tools/wrk
 t/asgi/bench/setup_venv.sh
 t/asgi/bench/bench.sh [seconds] [rounds]
+
+# WebSocket conformance (Autobahn|Testsuite, docker): after WebSocket or codec changes
+t/asgi/autobahn.sh
 ```
 
 Before committing an engine change, run the whole suite in all four

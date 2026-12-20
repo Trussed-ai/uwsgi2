@@ -327,6 +327,28 @@ between runs and machines, ratios are what matters.
 - **Behind nginx** the ratios hold for plain requests; large WebSocket
   messages and big files are limited by nginx.
 
+### Conformance
+
+`t/asgi/autobahn.sh` runs the Autobahn|Testsuite fuzzing client (301 cases;
+the permessage-deflate ones, 12.* and 13.*, are left out) against the
+engine and uvicorn, serving the same echo application. December 2026:
+
+| | OK | non-strict | informational | failed |
+|---|---|---|---|---|
+| engine | 287 | 11 | 3 | 0 |
+| uvicorn (websockets) | 286 | 11 | 3 | 1 (7.1.5: close code 1002 instead of 1000) |
+
+- **Non-strict, both servers:** 3.2, 3.3, 4.1.3, 4.1.4, 4.2.3, 4.2.4, 5.15:
+  when a valid message and a faulty frame arrive together, the connection
+  is failed (1002) before the valid message is echoed. 6.4.1–6.4.4: invalid
+  UTF-8 in a fragmented text message is detected when the message is
+  complete, not as soon as the bad fragment arrives (1007).
+- **Informational:** 7.1.6 (a close processed before a big echo was
+  written) and 7.13.1–7.13.2 (close codes outside the valid ranges,
+  answered with 1002) are implementation-defined.
+- uWSGI's old blocking API (`uwsgi.websocket_recv()`) is not run: it does
+  not tell text from binary, so an echo cannot be conformant.
+
 The aggregator itself on the engine behaved identically to uvicorn in a
 27-check comparison (`/home/web/tc-dp2/compare_servers.py`); its throughput
 has not been measured.
@@ -350,7 +372,10 @@ has not been measured.
 - **Not built:** HTTP/2, TLS on uWSGI's sockets, permessage-deflate,
   `http.response.trailers`, `http.response.zerocopysend`, offload threads,
   uWSGI's internal routing on the engine's requests.
-- **Not run:** an Autobahn WebSocket conformance suite.
+- **WebSocket conformance is not strict everywhere.** See
+  [Conformance](#conformance): the engine fails the connection without
+  first delivering a message that arrived with the faulty frame, and checks
+  UTF-8 per message rather than per fragment. Autobahn accepts both.
 - **Switching the aggregator** needs more than the binary: `--http-socket`
   instead of `--socket`, logging configured from `log.yaml` (uvicorn did it),
   WebSocket limits set to uvicorn's (16 MB messages, 20 s pings), and
@@ -369,3 +394,4 @@ has not been measured.
 | `plugins/asgi/types.c` | the C callables given to the loop and the application |
 | `t/asgi/test_asgi.py`, `t/asgi/apps.py` | the tests, against real uWSGI processes, and their application |
 | `t/asgi/bench/` | the benchmark suite (its own README) |
+| `t/asgi/autobahn.sh` | the Autobahn WebSocket conformance run |
