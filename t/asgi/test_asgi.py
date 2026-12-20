@@ -1446,6 +1446,32 @@ class LogVarTest(WebSocketTestCase):
         self.assertEqual(self.lines('/ws/logvar?sid=w1 rid=- sid=w1 ev=close'), ['/ws/logvar?sid=w1 rid=- sid=w1 ev=close'])
 
 
+class RequestContextTest(unittest.TestCase):
+    """The application is called in its request's own context, not in the engine's."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = Server('--log-format', 'RC %(uri) rid=%(request_id)', app=('--asgi', 'apps:sync_call_app'))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+
+    def test_context_variable_set_by_the_call_stays_with_its_request(self):
+        client = Client()
+        try:
+            self.assertEqual(client.get('/call-var?set=a')[2], b'a')
+            # the next request of the same connection, and of another one, start without it
+            self.assertEqual(client.get('/call-var')[2], b'-')
+        finally:
+            client.close()
+        self.assertEqual(get('/call-var')[2], b'-')
+
+    def test_logvar_set_by_the_call(self):
+        self.assertEqual(get('/call-var?rid=c1')[2], b'-')
+        self.assertEqual([line[3:] for line in wait_log(self.server, 'RC /call-var?rid=c1')], ['/call-var?rid=c1 rid=c1'])
+
+
 class RequestTimeLogTest(unittest.TestCase):
     """%(msecs) is the time of the request itself: not the idle time of its keep-alive connection."""
 

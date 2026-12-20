@@ -340,7 +340,10 @@ uwsgi.get_logvar('request_id')                  # b'...' or None
 - **Which request:** `uwsgi.*` functions act on the request of the asyncio
   task that calls them, and of the tasks that task starts. The engine keeps
   the request in a context variable, so this holds with many requests in
-  flight and anywhere in the application's code.
+  flight and anywhere in the application's code. Each request has a
+  context of its own (Python 3.11 and newer): context variables the
+  application sets, even while it is being called, do not reach other
+  requests.
 - **When:** a variable must be set before the request ends, because its
   line is written then. A task that outlives its request gets `SystemError`.
 - **WebSockets:** a variable set before `websocket.accept` is in both lines.

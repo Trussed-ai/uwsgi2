@@ -441,12 +441,18 @@ static void asgi_loop() {
 	uasgi.task_type = asgi_attr(asyncio, "Task");
 
 #if PY_VERSION_HEX >= 0x030c0000
-	// Task(coro, loop=loop, eager_start=True)
+	// Task(coro, loop=loop, eager_start=True, context=ctx)
 	if (!uasgi.no_eager) {
-		uasgi.task_kwnames = Py_BuildValue("(ss)", "loop", "eager_start");
+		uasgi.task_kwnames = Py_BuildValue("(sss)", "loop", "eager_start", "context");
 		if (!uasgi.task_kwnames)
 			uwsgi_pyexit;
 	}
+#endif
+#ifdef ASGI_TASK_CONTEXT
+	// loop.create_task(coro, context=ctx)
+	uasgi.create_task_kwnames = Py_BuildValue("(s)", "context");
+	if (!uasgi.create_task_kwnames)
+		uwsgi_pyexit;
 #endif
 
 	uasgi.tasks = PySet_New(NULL);

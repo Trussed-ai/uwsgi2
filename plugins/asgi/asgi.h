@@ -18,6 +18,11 @@
 extern struct uwsgi_server uwsgi;
 extern struct uwsgi_python up;
 
+// each request's task gets its context from the engine (Task(..., context=), Python 3.11)
+#if PY_VERSION_HEX >= 0x030b0000
+#define ASGI_TASK_CONTEXT 1
+#endif
+
 // connection states
 #define ASGI_FREE	0
 // waiting for (the rest of) a request head
@@ -300,7 +305,9 @@ struct uwsgi_asgi {
 	PyObject *flush_cb;
 	int flush_scheduled;
 	PyObject *task_type;
+	// Task(coro, loop=, eager_start=True, context=), loop.create_task(coro, context=)
 	PyObject *task_kwnames;
+	PyObject *create_task_kwnames;
 	// strong references to the running tasks
 	PyObject *tasks;
 	PyObject *lifespan;

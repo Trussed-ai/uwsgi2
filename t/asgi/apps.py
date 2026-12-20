@@ -1,6 +1,7 @@
 """ASGI application used by test_asgi.py: one behaviour per path."""
 
 import asyncio
+import contextvars
 import itertools
 import json
 import os
@@ -381,3 +382,32 @@ async def app(scope, receive, send):
 
     else:
         await respond(send, b'not found', status=404)
+
+
+CALL_VAR = contextvars.ContextVar('call_var', default='-')
+
+
+class SyncCallApp:
+    """An application object whose __call__ does work before returning its coroutine.
+
+    What it sets in a context variable there belongs to its request, and the
+    request's uwsgi.* functions already work.
+    """
+
+    def __call__(self, scope, receive, send):
+        if scope['type'] == 'http' and scope['path'] == '/call-var':
+            import uwsgi
+
+            query = {k: v[0] for k, v in parse_qs(scope['query_string'].decode()).items()}
+            if 'set' in query:
+                CALL_VAR.set(query['set'])
+            if 'rid' in query:
+                uwsgi.set_logvar('request_id', query['rid'])
+            return self.call_var(send)
+        return app(scope, receive, send)
+
+    async def call_var(self, send):
+        await respond(send, CALL_VAR.get().encode())
+
+
+sync_call_app = SyncCallApp()

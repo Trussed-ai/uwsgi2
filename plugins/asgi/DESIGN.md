@@ -146,7 +146,13 @@ plane, which serves its own frontend from FastAPI, is the reason for
   task, and every task it starts, inherits. The engine sets uWSGI's
   `current_wsgi_req` hook from it, so `uwsgi.*` functions
   (`uwsgi.set_logvar()`...) act on the request of the running task. A task
-  that outlives its request gets `SystemError`.
+  that outlives its request gets `SystemError`. On Python 3.11 and newer
+  each request gets a context of its own, a copy of the engine's with the
+  variable set: the application is called in it and its task runs in it
+  (`Task(..., context=)`). The engine's own context never changes, so what
+  an application sets while it is being called stays with its request.
+  Before 3.11 the variable is set in the engine's context and reset once
+  the task has copied it.
 - **Proxy headers** follow uvicorn's `ProxyHeadersMiddleware`, so an
   application sees the same scope under either server. The scheme comes
   from the socket or from trusted proxies only: uWSGI's core copies
@@ -304,6 +310,10 @@ In order. The commit messages of the `asgi` branch have the details.
 9. **WebSocket open lines and log variables;** `uwsgi.set_logvar()` made to
    act on the running task's request instead of adding a new API. The
    context variable costs about 0.3–0.8 µs a request, so it is always on.
+   Giving the task its context instead of setting and resetting the
+   variable around the call made it about 0.06 µs cheaper (about 0.23 µs of
+   context work a request remains), and stopped a context variable set
+   while the application is called from leaking into later requests.
 10. **A request starts when its first bytes are read,** not at `accept()`
     as in stock uWSGI: on keep-alive connections, timing from accept would
     count the idle time before each request.
