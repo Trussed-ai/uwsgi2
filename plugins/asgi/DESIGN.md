@@ -367,24 +367,35 @@ In order. The commit messages of the `asgi` branch have the details.
 
 ## Measurements
 
-From the development machine (4-CPU Xeon 8370C), December 2026, backend
-pinned to one CPU, mean of two 10-second rounds, requests or messages per
-second. `t/asgi/bench/bench.sh` reproduces them; absolute numbers move
-between runs and machines, ratios are what matters.
+From the development machine (4-CPU Xeon 8370C), 20 December 2026, build
+`c3b9f3f6` (later builds measured the same), backend pinned to one CPU,
+mean of two 10-second rounds, requests or messages per second.
+`t/asgi/bench/bench.sh` reproduces them; absolute numbers move between runs
+and machines (±2–3%), ratios are what matters.
 
 | Case (direct, no nginx) | uvicorn | Granian | engine |
 |---|---|---|---|
-| bare ASGI GET | 29,327 | 37,194 | 69,558 |
-| bare POST 2 KB, echoed | 22,745 | 18,709 | 54,078 |
-| bare stream, 20 chunks | 5,450 | 7,030 | 42,074 |
-| WebSocket echo, 32 B, batches of 50 | 66,715 | 28,640 | 973,875 |
-| WebSocket ping-pong, 32 B | 45,391 | 32,738 | 111,335 |
-| FastAPI GET JSON | 8,188 | 7,949 | 8,821 |
-| FastAPI `StaticFiles`, 8 KB file | 2,069 | 3,424 | 3,467 (50,409 with `static-map`) |
-| FastAPI `StaticFiles`, 3.3 MB file | 172 | 544 | 1,334 (client-bound) |
+| bare ASGI GET | 29,447 | 37,410 | 61,587 |
+| bare POST 2 KB, echoed | 22,849 | 19,097 | 50,314 |
+| bare stream, 20 chunks | 5,496 | 7,152 | 39,464 |
+| bare GET, a new connection each | 8,344 | 21,359 | 29,180 (client-bound) |
+| WebSocket echo, 32 B, batches of 50 | 66,605 | 28,400 | 958,832 |
+| WebSocket ping-pong, 32 B | 45,712 | 33,366 | 114,096 (client-bound) |
+| WebSocket echo, 16 KB | 32,239 | 18,651 | 58,740 |
+| FastAPI GET JSON | 8,238 | 7,909 | 8,719 |
+| FastAPI `StaticFiles`, 8 KB file | 2,061 | 3,370 | 3,315 (50,013 with `static-map`) |
+| FastAPI `StaticFiles`, 3.3 MB file | 172 | 534 | 1,330 (client-bound) |
 
-- **The bare app** shows the server's own cost: the engine is about 2× to
-  2.4× uvicorn on plain requests, more on bursts of writes.
+- **The bare app** shows the server's own cost: the engine is about 2.1×
+  to 2.2× uvicorn on plain requests, 7× on streamed responses and far more
+  on bursts of WebSocket messages.
+- **Features since the first measurements cost about 1.7 µs a request:**
+  the bare GET was 69,558 before `uwsgi.set_logvar()` was made to act on
+  the running task's request. Run
+  side by side, the builds of each step gave 68.9k, then 65.0k with the
+  context variable (decision 9), 63.1k with the start time in the scope
+  (decision 11), and 61.6k with pathsend, static-map and llhttp; nothing
+  of it is measurable under a framework.
 - **Under FastAPI** the framework dominates: the engine is a few percent to
   10% ahead on request/response, more on WebSockets and files. Profiles put
   the engine's own code at 2–3% of a FastAPI worker. A FastAPI request
