@@ -1,0 +1,64 @@
+diff --git a/tests/asgi/test_asgi_servers.py b/tests/asgi/test_asgi_servers.py
+index 1f92f2c..483cb2d 100644
+--- a/tests/asgi/test_asgi_servers.py
++++ b/tests/asgi/test_asgi_servers.py
+@@ -647,7 +647,37 @@ run(config)
+     )
+ 
+ 
+-@pytest.fixture(params=['daphne', 'granian', 'hypercorn', 'uvicorn'])
++def _uwsgi_factory(host, port):
++    # NOTE: the asgi loop engine of uWSGI (github.com/Trussed-ai/uwsgi2, branch
++    #   asgi), one worker, in the virtualenv that runs the tests; uvicorn's
++    #   limits for request heads and WebSocket messages.
++    return subprocess.Popen(
++        (
++            os.environ['UWSGI_BIN'],
++            '--http-socket',
++            f'{host}:{port}',
++            '--asgi',
++            '_asgi_test_app:application',
++            '--chdir',
++            _MODULE_DIR,
++            '--virtualenv',
++            sys.prefix,
++            '--master',
++            '--workers',
++            '1',
++            '--die-on-term',
++            '--buffer-size',
++            '65535',
++            '--websockets-max-size',
++            '16384',
++        )
++        + tuple(os.environ.get('UWSGI_ARGS', '').split()),
++        cwd=_MODULE_DIR,
++        stdin=subprocess.DEVNULL,
++    )
++
++
++@pytest.fixture(params=['daphne', 'granian', 'hypercorn', 'uvicorn', 'uwsgi'])
+ def asgi_server(request):
+     if _WIN32 and request.param == 'daphne':
+         pytest.skip('daphne does not support windows')
+@@ -656,13 +686,19 @@ def asgi_server(request):
+ 
+ @pytest.fixture()
+ def process_factory(asgi_server):
+-    pytest.importorskip(asgi_server)
++    if asgi_server == 'uwsgi':
++        # NOTE: the uwsgi module exists only inside uWSGI
++        if not os.environ.get('UWSGI_BIN'):
++            pytest.skip('UWSGI_BIN is not set')
++    else:
++        pytest.importorskip(asgi_server)
+ 
+     servers = {
+         'daphne': _daphne_factory,
+         'granian': _granian_factory,
+         'hypercorn': _hypercorn_factory,
+         'uvicorn': _uvicorn_factory,
++        'uwsgi': _uwsgi_factory,
+     }
+     return servers[asgi_server]
+ 

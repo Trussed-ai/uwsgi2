@@ -329,7 +329,32 @@ between runs and machines, ratios are what matters.
 
 ### Conformance
 
-`t/asgi/autobahn.sh` runs the Autobahn|Testsuite fuzzing client (301 cases;
+There is no official conformance suite for ASGI servers or for HTTP/1.1
+servers. Three third-party suites are run against the engine, each with
+uvicorn as a baseline, by scripts in `t/asgi/`. December 2026:
+
+| Suite | What it checks | engine | uvicorn |
+|---|---|---|---|
+| Falcon's ASGI server tests, 4.4.0 (`falcon_servers.sh`) | an application's view of a server: methods, bodies, SSE and disconnects, static files, WebSockets | 45 of 45 | 45 of 45 |
+| Autobahn\|Testsuite (`autobahn.sh`) | WebSocket protocol | 0 failures | 1 failure |
+| Http11Probe (`http11probe.sh`) | HTTP/1.1 request parsing against RFC 9110/9112: smuggling, malformed input | **54 of 170 scored tests fail** | 11 fail |
+
+**Falcon** runs one test module against several real servers (uvicorn,
+daphne, Granian, Hypercorn); `t/asgi/falcon-uwsgi.patch` adds the engine.
+
+**Http11Probe** shows the engine's weakest part: it parses requests with
+uWSGI's `proto/http.c` and accepts what it should refuse with 400. Of the
+54 failures, 36 are smuggling vectors (34 of them pass on uvicorn): a
+request with both `Content-Length` and `Transfer-Encoding`, conflicting or
+non-numeric `Content-Length`s (`-1`, `+5`, `0x5`...), unknown or malformed
+transfer codings (`identity`, `chunked, chunked`, empty), obs-fold, space
+before a colon, a chunk size with a leading space. The rest: NUL and obs-fold
+reaching the application inside header values (a CR LF in a value the
+application may copy into a response), `Host` missing, repeated or with a
+path, `CONNECT` and `*` targets served, and `PRI * HTTP/2.0` answered as
+`HTTP/2.0 200`. See [Open questions](#open-questions-and-known-gaps).
+
+**Autobahn**: `t/asgi/autobahn.sh` runs the Autobahn|Testsuite fuzzing client (301 cases;
 the permessage-deflate ones, 12.* and 13.*, are left out) against the
 engine and uvicorn, serving the same echo application. December 2026:
 
@@ -354,6 +379,14 @@ The aggregator itself on the engine behaved identically to uvicorn in a
 has not been measured.
 
 ## Open questions and known gaps
+
+- **Request validation is too lenient** (Http11Probe, see
+  [Conformance](#conformance)). It is a request-smuggling risk wherever a
+  proxy or another server in front parses the same bytes differently. nginx
+  rewrites requests before passing them on, which narrows it, but an engine
+  facing clients, or behind a proxy that passes requests through, needs a
+  strict check of the request head (framing headers, field syntax, `Host`)
+  and of chunk sizes before anything else runs.
 
 - **Blocking code in the application** stalls every connection of the
   worker, as under any async server; with batching it also holds back what
@@ -395,3 +428,5 @@ has not been measured.
 | `t/asgi/test_asgi.py`, `t/asgi/apps.py` | the tests, against real uWSGI processes, and their application |
 | `t/asgi/bench/` | the benchmark suite (its own README) |
 | `t/asgi/autobahn.sh` | the Autobahn WebSocket conformance run |
+| `t/asgi/http11probe.sh` | the Http11Probe HTTP/1.1 conformance run |
+| `t/asgi/falcon_servers.sh`, `t/asgi/falcon-uwsgi.patch` | Falcon's ASGI server tests, with the engine added |

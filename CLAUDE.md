@@ -41,8 +41,10 @@ ASGI_TEST_VENV=/path/to/venv python t/asgi/test_asgi.py PathsendTest StaticMapTe
 t/asgi/bench/setup_venv.sh
 t/asgi/bench/bench.sh [seconds] [rounds]
 
-# WebSocket conformance (Autobahn|Testsuite, docker): after WebSocket or codec changes
-t/asgi/autobahn.sh
+# third-party conformance suites, engine against uvicorn (results in DESIGN.md)
+t/asgi/falcon_servers.sh   # Falcon's ASGI server tests: after HTTP or WebSocket changes
+t/asgi/autobahn.sh         # WebSocket protocol (docker): after WebSocket or codec changes
+t/asgi/http11probe.sh      # HTTP/1.1 parsing and smuggling (docker): after parser or framing changes
 ```
 
 Before committing an engine change, run the whole suite in all four

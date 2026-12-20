@@ -356,6 +356,10 @@ The tests start real uWSGI servers on port 7411 (`ASGI_TEST_PORT`).
 `t/asgi/bench/` compares the engine with uvicorn and Granian, directly and
 behind nginx; see its [README](../../t/asgi/bench/README.md).
 
-`t/asgi/autobahn.sh` runs the Autobahn|Testsuite WebSocket conformance cases
-(with docker) against the engine and uvicorn; the results are in
-[DESIGN.md](DESIGN.md#conformance).
+Three third-party suites run against the engine and uvicorn, with their
+results in [DESIGN.md](DESIGN.md#conformance):
+
+- `t/asgi/falcon_servers.sh`: Falcon's ASGI server tests;
+- `t/asgi/autobahn.sh`: the Autobahn|Testsuite WebSocket cases (docker);
+- `t/asgi/http11probe.sh`: Http11Probe's HTTP/1.1 parsing and smuggling
+  tests (docker).
