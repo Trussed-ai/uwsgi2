@@ -1,9 +1,10 @@
 # CLAUDE.md
 
 Trussed AI's fork of uWSGI. The `asgi` branch adds a native ASGI loop engine,
-`plugins/asgi/`, as an experiment to replace uvicorn for Trussed's FastAPI
-services. The rest of the tree is upstream uWSGI 2.0.31 with Trussed's
-patches (`trussed/2.0.31`).
+`plugins/asgi/`, so that Trussed's FastAPI services can run on uWSGI itself
+instead of uvicorn inside uWSGI workers, keeping uWSGI's mules, caches and
+locks. The rest of the tree is upstream uWSGI 2.0.31 with Trussed's patches
+(`trussed/2.0.31`).
 
 ## Read first
 

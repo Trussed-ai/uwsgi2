@@ -8,18 +8,40 @@ reasons, what was measured, and what is still open. Read it before changing
 
 ## Why it exists
 
-Trussed AI's aggregator (an LLM gateway, FastAPI) runs under uWSGI, but
-uWSGI never sees its requests: a `python-worker-override`
-(`uwsgi_asyncworker.py` in the aggregator) hands the listening sockets to
-uvicorn with uvloop, and uWSGI is only the process manager, the cache and
-the mule host. The engine is an experiment: serve ASGI natively from
-uWSGI, so that one integrated server replaces uvicorn, httptools and the
-websockets library.
+uWSGI is old, but gold: a feature-rich, high-performance application
+server written mostly in C. Above all, it has coordination features that
+ASGI servers don't:
+
+- **Mules:** background processes managed by the master next to the
+  workers, restarted with them, reachable by uWSGI signals and messages.
+- **Caches:** key-value stores in shared memory that every worker and mule
+  reads and writes directly, with no IPC round trip, optionally persisted
+  to a file.
+- **Locks:** a locking subsystem shared by all the processes of the
+  instance.
+- The master around them: graceful reloads, worker recycling, stats, and
+  request logging in C.
+
+Trussed AI's services depend on them. The aggregator (an LLM gateway,
+FastAPI) runs its queue drainer and periodic jobs as mules, keeps its rate
+limits in a uWSGI cache, and uses uWSGI's locks. To keep all of that, they
+are ASGI applications run under uWSGI, but before this engine uWSGI never
+saw their requests: a `python-worker-override` (`uwsgi_asyncworker.py` in
+the aggregator) hands the listening sockets to uvicorn with uvloop, so
+uWSGI is only the process manager around another server.
+
+The engine serves ASGI natively, so that uWSGI's own request path (its
+parsers, its C request log, its accounting and its static files) replaces
+uvicorn, httptools and the websockets library, and the coordination
+features stay where they are.
 
 The bar was set at the start: the engine is worth having if it is at least
-a little faster than uvicorn with uvloop. It is measured **per CPU core**,
-because it is meant to run as one worker process with one thread per core
-(see [Measurements](#measurements)).
+a little faster than uvicorn with uvloop. The first analysis doubted it
+would be, since uvicorn's parts are mature and fast. The experiment showed
+otherwise: the engine outperformed uvicorn, by about 2× on bare
+applications and less under FastAPI, where the framework dominates. Speed
+is measured **per CPU core**, because the engine is meant to run as one
+worker process with one thread per core (see [Measurements](#measurements)).
 
 Status: the `asgi` branch of the Trussed-ai/uwsgi2 fork, based on
 `trussed/2.0.31`. Not deployed. A copy of the aggregator runs on it for
